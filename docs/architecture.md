@@ -23,12 +23,15 @@ flowchart LR
     gw --> rep[Отчёты]
 
     trips -->|HTTP: данные машины и водителя| fleet
-    fleet -->|HTTP: не занята ли перед списанием| trips
+    trips -->|HTTP: нет ли ремонта перед выпуском| maint
+    maint -->|HTTP: не была ли машина в рейсе| trips
+    fleet -->|HTTP: списание под блокировкой| trips
     maint -->|HTTP: госномер для заявки механика| fleet
+    rep -->|HTTP: список машин и водителей| fleet
 
-    trips -.->|"booking.*, trip.started, trip.finished"| mq{{RabbitMQ}}
+    trips -.->|"booking.*, trip.*, vehicle.to_due"| mq{{RabbitMQ}}
     maint -.->|"maintenance.ordered, .started, .completed"| mq
-    mq -.->|"trip.started, trip.finished"| maint
+    mq -.->|"trip.finished, vehicle.to_due"| maint
     mq -.->|"maintenance.*"| trips
     mq -.->|"все события"| rep
 
@@ -84,12 +87,14 @@ sequenceDiagram
     T-)Q: booking.created
     Q-)R: запись в журнал
 
-    D->>T: POST /bookings/1/start
-    Note over T: все правила выпуска заново (БП-1, 2, 4, 8, 11, 12)
+    D->>T: POST /bookings/1/start (кто провёл медосмотр и техосмотр)
+    Note over T: все правила выпуска заново (БП-1, 2, 4, 8, 11, 12, 16)
+    T->>S: нет ли открытого ремонта?
+    S-->>T: нет
     T-)Q: trip.started
-    Q-)S: машина не в парке
+    Q-)R: запись в журнал
 
-    D->>T: POST /trips/1/finish (пробег, замечание «стучит подвеска»)
+    D->>T: POST /trips/1/finish (одометр, замечание «стучит подвеска»)
     Note over T: машина сразу не допущена (БП-3)
     T-)Q: trip.finished
     Q-)S: trip.finished
@@ -97,7 +102,8 @@ sequenceDiagram
     S-)Q: maintenance.ordered
 
     M->>S: начать и завершить ремонт
-    Note over S: БП-5: будни 8:00-17:00, машина в парке
+    S->>T: когда машина была в рейсе?
+    Note over S: БП-5: рабочие дни 8:00-17:00, работа не пересекается с рейсами
     S-)Q: maintenance.completed
     Q-)T: maintenance.completed
     Note over T: запрет снят

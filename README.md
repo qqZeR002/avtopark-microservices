@@ -42,6 +42,10 @@ flowchart LR
     gw --> maint[Обслуживание]
     gw --> rep[Отчёты]
     trips -->|HTTP| fleet
+    trips -->|HTTP| maint
+    maint -->|HTTP| trips
+    fleet -->|HTTP| trips
+    rep -->|HTTP| fleet
     trips -.->|"события"| mq{{RabbitMQ}}
     maint -.->|"события"| mq
     mq -.-> maint

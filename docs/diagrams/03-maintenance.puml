@@ -16,9 +16,9 @@ rectangle "Сервис обслуживания" {
   usecase "Начать работу" as Begin
   usecase "Завершить работу" as Done
   usecase "Проверить рабочее время:\nрабочие дни 8:00-17:00,\nкроме праздников (БП-5)" as CheckTime
-  usecase "Проверить, что машина\nне в поездке" as CheckOnTrip
+  usecase "Проверить, что машина\nне была в рейсе в это время" as CheckOnTrip
   usecase "Отказать с объяснением" as Refuse
-  usecase "Допустить машину к выезду,\nпосле ТО обнулить пробег" as Unblock
+  usecase "Допустить машину к выезду,\nпосле ТО пересчитать пробег" as Unblock
 }
 
 Trips --> AutoRepair
@@ -31,6 +31,7 @@ Mech --> Done
 Begin ..> CheckTime : <<include>>
 Begin ..> CheckOnTrip : <<include>>
 Done ..> CheckTime : <<include>>
+Done ..> CheckOnTrip : <<include>>
 Refuse ..> CheckTime : <<extend>>
 Done ..> Unblock : <<include>>
 Unblock --> Trips

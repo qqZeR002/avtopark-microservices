@@ -18,7 +18,7 @@ rectangle "Сервис поездок" {
   usecase "Проверить занятость\nна это время (БП-12)" as CheckBusy
   usecase "Выпустить по заявке" as StartBooking
   usecase "Срочная поездка\nбез заявки" as StartUrgent
-  usecase "Проверить правила выпуска:\nБП-1, 2, 4, 6, 7, 8, 11, 12" as CheckRules
+  usecase "Проверить правила выпуска:\nБП-1, 2, 4, 6, 7, 8, 11, 12;\nнет ли ремонта у механика" as CheckRules
   usecase "Отметить предрейсовые\nмедосмотр и техосмотр (БП-16)" as Prechecks
   usecase "Распечатать путевой лист" as Waybill
   usecase "Отказать с объяснением" as Refuse
