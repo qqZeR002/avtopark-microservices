@@ -4,13 +4,28 @@
 (часовой пояс задаётся переменной BUSINESS_TZ).
 """
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
 from pydantic import PlainSerializer
 
 BUSINESS_TZ = ZoneInfo(os.getenv("BUSINESS_TZ", "Europe/Minsk"))
+
+# Нерабочие праздничные дни: "ММ-ДД" повторяется каждый год, "ГГГГ-ММ-ДД" - разовая дата
+# (Радуница и другие переходящие праздники). По умолчанию - праздники Беларуси.
+HOLIDAYS = [item.strip() for item in os.getenv(
+    "HOLIDAYS",
+    "01-01,01-02,01-07,03-08,05-01,05-09,07-03,11-07,12-25,2026-04-21,2027-05-11",
+).split(",") if item.strip()]
+
+
+def is_holiday(day: date) -> bool:
+    return day.strftime("%m-%d") in HOLIDAYS or day.isoformat() in HOLIDAYS
+
+
+def is_workday(day: date) -> bool:
+    return day.weekday() < 5 and not is_holiday(day)
 
 
 def now_utc() -> datetime:

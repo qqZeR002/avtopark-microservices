@@ -25,11 +25,28 @@ logging.getLogger("pika").setLevel(logging.CRITICAL)
 RABBIT_URL = os.getenv("RABBIT_URL", "amqp://guest:guest@rabbitmq:5672/")
 EXCHANGE = "autopark.events"
 
+# Все очереди системы и события, которые в них попадают.
+# Каждый сервис при подключении объявляет их все, а не только свою. Иначе событие,
+# отправленное до первого запуска получателя, ушло бы в пустоту: RabbitMQ молча
+# выбрасывает сообщения, для которых ещё нет ни одной очереди.
+QUEUES = {
+    # сервис обслуживания: знает, какие машины в поездке, и создаёт заявки после возвращения
+    "maintenance.trip-finished": ["trip.started", "trip.finished", "vehicle.to_due"],
+    # сервис поездок: снимает и ставит запрет выпуска машины по работе механиков
+    "trips.maintenance-completed": ["maintenance.ordered", "maintenance.started", "maintenance.completed"],
+    # отчёты и журнал: все события системы
+    "reports.all-events": ["trip.*", "maintenance.*", "booking.*", "vehicle.*"],
+}
+
 
 def _open_channel():
     connection = pika.BlockingConnection(pika.URLParameters(RABBIT_URL))
     channel = connection.channel()
     channel.exchange_declare(EXCHANGE, exchange_type="topic", durable=True)
+    for queue, event_types in QUEUES.items():
+        channel.queue_declare(queue, durable=True)
+        for event_type in event_types:
+            channel.queue_bind(queue, EXCHANGE, routing_key=event_type)
     return connection, channel
 
 
@@ -47,7 +64,8 @@ def _publish_pending(session_factory, outbox_model, channel):
             .limit(50)
         )
         for event in session.scalars(query).all():
-            body = {"event_id": event.event_id, "type": event.event_type, "data": event.data}
+            body = {"event_id": event.event_id, "type": event.event_type, "data": event.data,
+                    "at": event.created_at.isoformat() if event.created_at else None}
             channel.basic_publish(
                 exchange=EXCHANGE,
                 routing_key=event.event_type,
@@ -73,11 +91,11 @@ def _publisher_loop(session_factory, outbox_model):
             time.sleep(3)
 
 
-def _consumer_loop(queue: str, event_types: list[str], handler):
+def _consumer_loop(queue: str, handler):
     def on_message(channel, method, properties, body):
         event = json.loads(body)
         try:
-            handler(event["type"], event["data"])
+            handler(event)
             channel.basic_ack(method.delivery_tag)
         except Exception:
             # Вернём сообщение в очередь и попробуем позже
@@ -87,13 +105,10 @@ def _consumer_loop(queue: str, event_types: list[str], handler):
 
     while True:
         try:
-            connection, channel = _open_channel()
-            channel.queue_declare(queue, durable=True)
-            for event_type in event_types:
-                channel.queue_bind(queue, EXCHANGE, routing_key=event_type)
+            connection, channel = _open_channel()  # очередь объявлена здесь, см. QUEUES
             channel.basic_qos(prefetch_count=1)
             channel.basic_consume(queue, on_message)
-            log.info("Очередь %s слушает события %s", queue, event_types)
+            log.info("Очередь %s слушает события %s", queue, QUEUES[queue])
             channel.start_consuming()
         except Exception as error:
             log.warning("Нет связи с RabbitMQ (%s), повтор через 3 с", error)
@@ -105,7 +120,8 @@ def start_publisher(session_factory, outbox_model):
     thread.start()
 
 
-def start_consumer(queue: str, event_types: list[str], handler):
-    """handler(event_type, data) должен спокойно переносить повторную доставку одного события."""
-    thread = threading.Thread(target=_consumer_loop, args=(queue, event_types, handler), daemon=True)
+def start_consumer(queue: str, handler):
+    """queue - одна из QUEUES. handler(event) получает словарь с ключами event_id, type,
+    data, at и должен спокойно переносить повторную доставку одного события."""
+    thread = threading.Thread(target=_consumer_loop, args=(queue, handler), daemon=True)
     thread.start()

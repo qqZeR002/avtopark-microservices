@@ -3,30 +3,35 @@ left to right direction
 skinparam packageStyle rectangle
 skinparam shadowing false
 skinparam defaultFontName Arial
-title Механик: обслуживание машин
+title Механик: ремонт и плановое ТО
 
 actor "Механик" as Mech
 actor "Сервис\nпоездок" as Trips <<система>>
 
 rectangle "Сервис обслуживания" {
+  usecase "Заявка на ремонт:\nводитель сообщил о неисправности" as AutoRepair
+  usecase "Заявка на ТО заранее:\nподходит пробег или срок\n(и у стоящей машины)" as AutoTO
+  usecase "Открыть заявку самому\n(ремонт или ТО)" as Manual
   usecase "Посмотреть очередь заявок" as Queue
-  usecase "Начать обслуживание" as Begin
-  usecase "Завершить обслуживание" as Done
-  usecase "Проверить рабочее время:\nбудни 8:00–17:00 (БП-5)" as CheckTime
-  usecase "Отказать: сервис\nсейчас не работает" as Refuse
-  usecase "Разрешить выпуск машины" as Unblock
-  usecase "Принять заявку\nпосле поездки" as Accept
+  usecase "Начать работу" as Begin
+  usecase "Завершить работу" as Done
+  usecase "Проверить рабочее время:\nрабочие дни 8:00-17:00,\nкроме праздников (БП-5)" as CheckTime
+  usecase "Проверить, что машина\nне в поездке" as CheckOnTrip
+  usecase "Отказать с объяснением" as Refuse
+  usecase "Допустить машину к выезду,\nпосле ТО обнулить пробег" as Unblock
 }
 
+Trips --> AutoRepair
+Trips --> AutoTO
+Mech --> Manual
 Mech --> Queue
 Mech --> Begin
 Mech --> Done
 
 Begin ..> CheckTime : <<include>>
+Begin ..> CheckOnTrip : <<include>>
 Done ..> CheckTime : <<include>>
 Refuse ..> CheckTime : <<extend>>
 Done ..> Unblock : <<include>>
-
-Trips --> Accept
 Unblock --> Trips
 @enduml

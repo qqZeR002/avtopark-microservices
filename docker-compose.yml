@@ -5,6 +5,7 @@ x-service-defaults: &service-defaults
   restart: unless-stopped
   environment: &common-env
     BUSINESS_TZ: ${BUSINESS_TZ:-Europe/Minsk}
+    HOLIDAYS: ${HOLIDAYS:-01-01,01-02,01-07,03-08,05-01,05-09,07-03,11-07,12-25,2026-04-21,2027-05-11}
     RABBIT_URL: amqp://${RABBIT_USER:-autopark}:${RABBIT_PASSWORD:-autopark_demo}@rabbitmq:5672/
 
 services:
@@ -28,7 +29,7 @@ services:
       RABBITMQ_DEFAULT_USER: ${RABBIT_USER:-autopark}
       RABBITMQ_DEFAULT_PASS: ${RABBIT_PASSWORD:-autopark_demo}
     ports:
-      - "127.0.0.1:15672:15672"   # панель RabbitMQ, только с этого компьютера
+      - "127.0.0.1:${RABBIT_UI_PORT:-15672}:15672"   # панель RabbitMQ, только с этого компьютера
     volumes:
       - rabbitdata:/var/lib/rabbitmq
     healthcheck:
@@ -41,7 +42,9 @@ services:
     <<: *service-defaults
     build: ./services/fleet
     environment:
+      BUSINESS_TZ: ${BUSINESS_TZ:-Europe/Minsk}
       DATABASE_URL: postgresql+psycopg://fleet_user:${SERVICE_DB_PASSWORD:-service_demo}@postgres:5432/fleet_db
+      TRIPS_URL: http://trips:8000   # проверка перед списанием машины / увольнением водителя
     depends_on:
       postgres: {condition: service_healthy}
 
@@ -52,9 +55,19 @@ services:
       <<: *common-env
       DATABASE_URL: postgresql+psycopg://trips_user:${SERVICE_DB_PASSWORD:-service_demo}@postgres:5432/trips_db
       FLEET_URL: http://fleet:8000
+      MAINTENANCE_URL: http://maintenance:8000   # перед выпуском: нет ли ремонта
+      TO_INTERVAL_KM: ${TO_INTERVAL_KM:-10000}
+      TO_INTERVAL_DAYS: ${TO_INTERVAL_DAYS:-180}
+      TO_WARNING_KM: ${TO_WARNING_KM:-1000}
+      MAX_DRIVING_HOURS_PER_DAY: ${MAX_DRIVING_HOURS_PER_DAY:-12}
+      MAX_AVG_SPEED_KMH: ${MAX_AVG_SPEED_KMH:-90}
+      MIN_REST_HOURS: ${MIN_REST_HOURS:-11}
+      MAX_SHIFT_HOURS: ${MAX_SHIFT_HOURS:-13}
+      HOUSEKEEPING_SECONDS: ${HOUSEKEEPING_SECONDS:-60}
     depends_on:
       postgres: {condition: service_healthy}
       rabbitmq: {condition: service_healthy}
+      fleet: {condition: service_healthy}
 
   maintenance:
     <<: *service-defaults
@@ -62,6 +75,8 @@ services:
     environment:
       <<: *common-env
       DATABASE_URL: postgresql+psycopg://maintenance_user:${SERVICE_DB_PASSWORD:-service_demo}@postgres:5432/maintenance_db
+      FLEET_URL: http://fleet:8000
+      TRIPS_URL: http://trips:8000   # работа механика не должна пересекаться с поездками
     depends_on:
       postgres: {condition: service_healthy}
       rabbitmq: {condition: service_healthy}
@@ -72,6 +87,7 @@ services:
     environment:
       <<: *common-env
       DATABASE_URL: postgresql+psycopg://reports_user:${SERVICE_DB_PASSWORD:-service_demo}@postgres:5432/reports_db
+      FLEET_URL: http://fleet:8000   # простаивающие машины и водители в отчётах
     depends_on:
       postgres: {condition: service_healthy}
       rabbitmq: {condition: service_healthy}
@@ -85,6 +101,12 @@ services:
       DISPATCHER_PASSWORD: ${DISPATCHER_PASSWORD:-dispatcher_demo}
       MECHANIC_PASSWORD: ${MECHANIC_PASSWORD:-mechanic_demo}
       MANAGER_PASSWORD: ${MANAGER_PASSWORD:-manager_demo}
+      ADMIN_NAME: ${ADMIN_NAME:-Козлова Н. И.}
+      DISPATCHER_NAME: ${DISPATCHER_NAME:-Петрова Е. А.}
+      MECHANIC_NAME: ${MECHANIC_NAME:-Сидоренко В. П.}
+      MANAGER_NAME: ${MANAGER_NAME:-Орлов А. Н.}
+      # другие сотрудники: логин:роль:пароль:ФИО через точку с запятой
+      USERS: ${USERS:-dispatcher2:dispatcher:dispatcher2_demo:Смирнов О. В.;mechanic2:mechanic:mechanic2_demo:Ковалёв Д. С.}
     ports:
       - "${GATEWAY_PORT:-8080}:8000"   # единственный вход в систему
     depends_on:
