@@ -3,25 +3,27 @@ left to right direction
 skinparam packageStyle rectangle
 skinparam shadowing false
 skinparam defaultFontName Arial
-title Администратор и руководитель: справочники и отчёты
+title Администратор и руководитель: справочники, отчёты, журнал
 
 actor "Администратор" as Admin
 actor "Руководитель" as Boss
+actor "Все роли" as All
 
 rectangle "Сервис справочников" {
-  usecase "Добавить машину" as AddVehicle
+  usecase "Добавить машину\n(одометр, последнее ТО)" as AddVehicle
   usecase "Списать машину" as OffVehicle
-  usecase "Добавить водителя" as AddDriver
+  usecase "Добавить водителя\n(срок действия прав)" as AddDriver
   usecase "Уволить водителя" as OffDriver
   usecase "Указать категорию\n(B, C, D)" as Category
   usecase "Проверить уникальность\nномера (БП-10)" as Unique
+  usecase "Проверить, что нет поездки\nи будущих заявок (БП-14)" as InUse
 }
 
 rectangle "Сервис отчётов" {
   usecase "Отчёт по использованию машин" as RepVehicles
   usecase "Отчёт по рабочему\nвремени водителей" as RepDrivers
   usecase "Выбрать период" as Period
-  usecase "Показать часы по дням" as ByDays
+  usecase "Журнал: кто, когда\nи что сделал" as Journal
 }
 
 Admin --> AddVehicle
@@ -33,10 +35,12 @@ AddVehicle ..> Category : <<include>>
 AddDriver ..> Category : <<include>>
 AddVehicle ..> Unique : <<include>>
 AddDriver ..> Unique : <<include>>
+OffVehicle ..> InUse : <<include>>
+OffDriver ..> InUse : <<include>>
 
 Boss --> RepVehicles
 Boss --> RepDrivers
 RepVehicles ..> Period : <<include>>
 RepDrivers ..> Period : <<include>>
-ByDays ..> RepDrivers : <<extend>>
+All --> Journal
 @enduml

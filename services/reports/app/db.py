@@ -3,7 +3,7 @@ import logging
 import os
 import time
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
@@ -25,11 +25,19 @@ def get_db():
         yield session
 
 
-def create_tables():
-    """Создаёт таблицы при старте. База может подниматься дольше сервиса, поэтому ждём."""
+def create_tables(upgrades: tuple[str, ...] = ()):
+    """Создаёт таблицы при старте. База может подниматься дольше сервиса, поэтому ждём.
+
+    create_all создаёт только отсутствующие таблицы и не трогает существующие.
+    Поэтому новые столбцы для уже работающей базы добавляются командами из upgrades
+    (вида "ALTER TABLE ... ADD COLUMN IF NOT EXISTS ...") - их можно выполнять много раз.
+    """
     for attempt in range(30):
         try:
             Base.metadata.create_all(engine)
+            with engine.begin() as connection:
+                for statement in upgrades:
+                    connection.execute(text(statement))
             return
         except OperationalError:
             log.warning("База ещё не готова, попытка %s", attempt + 1)

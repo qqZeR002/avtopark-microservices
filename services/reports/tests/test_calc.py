@@ -48,7 +48,7 @@ def test_vehicle_report():
     assert rows == [{
         "vehicle_id": 1, "vehicle_plate": "car-1", "trips_count": 2, "distance_km": 200.0,
         "hours_on_trips": 7.5, "hours_waiting_service": 20.0, "hours_in_service": 1.5,
-        "utilization_percent": 4.5,
+        "utilization_percent": 4.5, "work_utilization_percent": None,
     }]
 
 
@@ -76,3 +76,44 @@ def test_driver_report_groups_by_driver():
     assert rows[0]["hours_worked"] == 7.5
     assert rows[0]["hours_by_day"] == {"2026-11-02": 3.5, "2026-11-03": 4.0}
     assert rows[1]["hours_by_day"] == {"2026-11-04": 2.0, "2026-11-05": 2.0}
+
+
+def test_work_time_utilization():
+    from app.timeutil import is_workday
+    windows = calc.work_windows(WEEK_START, WEEK_END, MINSK, is_workday)
+    assert len(windows) == 5 and sum((b - a).total_seconds() for a, b in windows) / 3600 == 45
+    rows = calc.vehicle_report([trip(local(2, 8), local(2, 17, 0), 100)], [], WEEK_START, WEEK_END, NOW, windows)
+    assert rows[0]["work_utilization_percent"] == 20.0
+    assert rows[0]["utilization_percent"] == 5.4
+
+
+def test_trip_ending_at_midnight_keeps_mileage():
+    rows = calc.driver_report([trip(local(1, 20), local(2, 0), 90)], WEEK_START, WEEK_END, NOW, MINSK)
+    assert rows[0]["distance_km"] == 90 and rows[0]["trips_count"] == 1
+
+
+def test_trip_across_periods_is_counted_once():
+    night = [trip(local(8, 22), local(9, 2), 50)]
+    first = calc.vehicle_report(night, [], WEEK_START, WEEK_END, NOW)
+    second = calc.vehicle_report(night, [], WEEK_END, local(16, 0), NOW)
+    assert first[0]["trips_count"] + second[0]["trips_count"] == 1
+
+
+def test_waiting_for_repair_excludes_time_on_trip():
+    repair = service(local(2, 8), local(2, 16), local(2, 17))
+    rows = calc.vehicle_report([trip(local(2, 9), local(2, 12), 30)], [repair], WEEK_START, WEEK_END, NOW)
+    assert rows[0]["hours_waiting_service"] == 5.0
+
+
+def test_idle_vehicles_are_listed():
+    rows = calc.add_idle([], [{"id": 3, "plate": "car-3"}], "vehicle_id",
+                         lambda v: {"vehicle_id": v["id"], "trips_count": 0})
+    assert rows == [{"vehicle_id": 3, "trips_count": 0}]
+
+
+def test_advance_to_order_is_not_downtime():
+    """Заявка на ТО, созданная заранее, не означает, что машина стоит."""
+    planned = service(local(2, 12), None, None)
+    planned.blocking = False
+    rows = calc.vehicle_report([], [planned], WEEK_START, WEEK_END, NOW)
+    assert rows == []

@@ -1,59 +1,330 @@
-"""Сервис поездок: выпуск машин и приём их обратно (ФТ-5 - ФТ-7)."""
+"""Сервис поездок: заявки клиентов, выпуск машин, приём их обратно и допуск к работе.
+
+ФТ-5 - ФТ-7 (поездки), ФТ-14 - ФТ-17 (заявки клиентов).
+"""
 import logging
+import os
+import threading
+import time
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from fastapi import Depends, FastAPI, Header, HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import fleet_client, rules
+from . import fleet_client, maintenance_client, rules
 from .db import SessionLocal, create_tables, get_db
 from .messaging import add_event, start_consumer, start_publisher
-from .models import OutboxEvent, Trip
-from .schemas import TripFinish, TripOut, TripStart
-from .timeutil import to_utc
+from .models import Block, Booking, OutboxEvent, Retired, Trip, VehicleState
+from .rules import Busy, Situation
+from .schemas import (BookingCancel, BookingCreate, BookingOut, BookingStart, BookingUpdate,
+                      TripFinish, TripOut, TripStart)
+from .timeutil import format_local, now_utc, to_utc
 
 logging.basicConfig(level=logging.INFO)
 
+HOUSEKEEPING_SECONDS = int(os.getenv("HOUSEKEEPING_SECONDS", "60"))
 
-def handle_event(event_type: str, data: dict):
-    """Машину обслужили - запоминаем это, теперь её снова можно выпускать (БП-4)."""
+
+# ---------- События от сервиса обслуживания ----------
+
+def handle_event(event: dict):
+    """Механик открыл заявку, начал или закончил работу - меняем допуск машины (БП-4).
+
+    Обработчик переносит повторную доставку и события не по порядку.
+    """
+    data = event["data"]
+    order_id = data["order_id"]
     with SessionLocal() as db:
-        trip = db.get(Trip, data["trip_id"])
-        if trip is not None and trip.serviced_at is None:
-            trip.serviced_at = datetime.fromisoformat(data["finished_at"])
-            db.commit()
+        known = db.scalars(select(Block).where(Block.order_id == order_id)).all()
+        finished = any(block.kind == "done" for block in known)
+
+        if event["type"] == "maintenance.ordered" and data.get("blocking") and not finished:
+            defect = None
+            if data.get("trip_id"):
+                defect = db.scalar(select(Block).where(Block.trip_id == data["trip_id"],
+                                                       Block.kind == "defect"))
+            if defect is not None:
+                defect.order_id = order_id  # неисправность из поездки теперь в работе у механика
+            elif not known:
+                db.add(Block(vehicle_id=data["vehicle_id"], kind="repair", order_id=order_id,
+                             reason=f"Механик открыл заявку на ремонт №{order_id}: {data.get('reason') or ''}"))
+
+        elif event["type"] == "maintenance.started" and not finished:
+            if not any(block.kind == "in_service" for block in known):
+                db.add(Block(vehicle_id=data["vehicle_id"], kind="in_service", order_id=order_id,
+                             reason=f"Машина на обслуживании у механика (заявка №{order_id})"))
+
+        elif event["type"] == "maintenance.completed" and not finished:
+            done_at = datetime.fromisoformat(data["finished_at"])
+            linked = [Block.order_id == order_id]
+            if data.get("trip_id"):
+                linked.append((Block.trip_id == data["trip_id"]) & (Block.kind == "defect"))
+            for block in db.scalars(select(Block).where(or_(*linked), Block.cleared_at.is_(None))):
+                block.cleared_at = done_at
+            db.add(Block(vehicle_id=data["vehicle_id"], kind="done", order_id=order_id,
+                         reason="заявка выполнена", cleared_at=done_at))
+            state = vehicle_state(db, data["vehicle_id"])
+            state.free_from = max(filter(None, [state.free_from, done_at]))
+            if data.get("kind") == "to":
+                # ТО могли отметить задним числом: всё, что машина проехала после него, уже в счёт
+                state.km_since_to = db.scalar(select(func.coalesce(func.sum(Trip.distance_km), 0.0)).where(
+                    Trip.vehicle_id == data["vehicle_id"], Trip.finished_at > done_at))
+                state.last_to_at = max(filter(None, [state.last_to_at, done_at]))
+                state.to_requested_at = None
+        db.commit()
+
+
+def expire_bookings(db: Session, now: datetime):
+    overdue = db.scalars(select(Booking).where(
+        Booking.status.in_(("new", "assigned")), Booking.planned_end <= now).with_for_update()).all()
+    for booking in overdue:
+        booking.status = "expired"
+        booking.updated_at = now
+        add_event(db, OutboxEvent, "booking.expired", booking_event_data(booking, None))
+
+
+def request_due_to(db: Session, now: datetime):
+    """Заявка на ТО и для машины, которая стоит: срок по дате истекает и без поездок."""
+    try:
+        vehicles = fleet_client.list_vehicles()
+    except HTTPException:
+        return
+    for vehicle in vehicles:
+        if not vehicle["active"]:
+            continue
+        state = init_state(db, vehicle)
+        if state.to_requested_at is None and rules.needs_to_soon(
+                state.km_since_to, vehicle, state.last_to_at, now):
+            state.to_requested_at = now
+            due = rules.to_due_date(vehicle, state.last_to_at)
+            add_event(db, OutboxEvent, "vehicle.to_due", {
+                "vehicle_id": vehicle["id"], "vehicle_plate": vehicle["plate"],
+                "km_since_to": round(state.km_since_to, 1),
+                "due_date": due.isoformat() if due else None, "by": None,
+            })
+
+
+def housekeeping_loop():
+    while True:
+        try:
+            with SessionLocal() as db:
+                now = now_utc()
+                expire_bookings(db, now)
+                request_due_to(db, now)
+                db.commit()
+        except Exception:
+            logging.getLogger(__name__).exception("Плановая проверка не удалась")
+        time.sleep(HOUSEKEEPING_SECONDS)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    create_tables()
+    create_tables(upgrades=(
+        "ALTER TABLE trips ADD COLUMN IF NOT EXISTS finished_by VARCHAR(50)",
+        "ALTER TABLE trips ADD COLUMN IF NOT EXISTS booking_id INTEGER",
+        "ALTER TABLE trips ADD COLUMN IF NOT EXISTS planned_end TIMESTAMPTZ",
+        "ALTER TABLE trips ADD COLUMN IF NOT EXISTS defect VARCHAR(300)",
+        "ALTER TABLE trips ALTER COLUMN purpose TYPE VARCHAR(300)",
+        "ALTER TABLE trips ADD COLUMN IF NOT EXISTS odometer_start DOUBLE PRECISION",
+        "ALTER TABLE trips ADD COLUMN IF NOT EXISTS odometer_end DOUBLE PRECISION",
+        "ALTER TABLE trips ADD COLUMN IF NOT EXISTS medic VARCHAR(100)",
+        "ALTER TABLE trips ADD COLUMN IF NOT EXISTS inspector VARCHAR(100)",
+        "ALTER TABLE vehicle_state ADD COLUMN IF NOT EXISTS odometer DOUBLE PRECISION",
+        "ALTER TABLE vehicle_state ADD COLUMN IF NOT EXISTS to_requested_at TIMESTAMPTZ",
+    ))
     start_publisher(SessionLocal, OutboxEvent)
-    start_consumer("trips.maintenance-completed", ["maintenance.completed"], handle_event)
+    start_consumer("trips.maintenance-completed", handle_event)
+    threading.Thread(target=housekeeping_loop, daemon=True).start()
     yield
 
 
-app = FastAPI(title="Автопарк: поездки", lifespan=lifespan)
+app = FastAPI(title="Автопарк: поездки и заявки клиентов", lifespan=lifespan)
 
 
-def trip_event_data(trip: Trip) -> dict:
+# ---------- Вспомогательное ----------
+
+def lock(db: Session, vehicle_id: int | None = None, driver_id: int | None = None):
+    """НФТ-4: пока одна транзакция проверяет и меняет занятость машины и водителя,
+    вторая с той же машиной или тем же водителем ждёт. Порядок всегда: машина, потом водитель."""
+    if vehicle_id:
+        db.execute(text("SELECT pg_advisory_xact_lock(1, :id)"), {"id": vehicle_id})
+    if driver_id:
+        db.execute(text("SELECT pg_advisory_xact_lock(2, :id)"), {"id": driver_id})
+
+
+def vehicle_state(db: Session, vehicle_id: int) -> VehicleState:
+    state = db.get(VehicleState, vehicle_id)
+    if state is None:
+        state = VehicleState(vehicle_id=vehicle_id, km_since_to=0.0)
+        db.add(state)
+    return state
+
+
+def init_state(db: Session, vehicle: dict) -> VehicleState:
+    """Пробег и одометр машины при первой встрече берутся из справочника."""
+    state = vehicle_state(db, vehicle["id"])
+    if state.odometer is None:
+        odometer = vehicle.get("odometer_km") or 0.0
+        state.odometer = odometer
+        if state.last_to_at is None:
+            baseline = vehicle.get("last_to_odometer_km")
+            baseline = odometer if baseline is None else baseline
+            state.km_since_to = (state.km_since_to or 0.0) + max(0.0, odometer - baseline)
+    return state
+
+
+def maintenance_problem(vehicle: dict) -> str | None:
+    """Ремонт, открытый механиком, и работа у механика не должны зависеть от доставки событий:
+    перед выпуском спрашиваем сервис обслуживания напрямую. Недоступен - не выпускаем."""
+    reasons = maintenance_client.blocking_orders(vehicle["id"])
+    if reasons:
+        return f"Машина {vehicle['plate']} не допущена к выезду: " + "; ".join(reasons)
+    return None
+
+
+def active_trip(db: Session, column, value) -> Trip | None:
+    return db.scalar(select(Trip).where(column == value, Trip.status == "active"))
+
+
+def expected_end(trip: Trip, now: datetime) -> datetime:
+    """До какого времени машина и водитель заняты поездкой. Опоздание продлевает занятость."""
+    return max(trip.planned_end or now, now)
+
+
+def late_minutes(trip: Trip, now: datetime) -> int:
+    if trip.planned_end is None:
+        return 0
+    end = trip.finished_at or now
+    return max(0, int((end - trip.planned_end).total_seconds() // 60))
+
+
+def trip_out(trip: Trip) -> Trip:
+    trip.late_minutes = late_minutes(trip, now_utc())
+    return trip
+
+
+def build_situation(db: Session, vehicle: dict, driver: dict, now: datetime,
+                    exclude_booking: int | None = None, trips_are_busy: bool = False,
+                    around: datetime | None = None) -> Situation:
+    """Собирает всё, что нужно правилам, про конкретные машину и водителя.
+
+    around - начало проверяемого отрезка: для лимита часов берутся поездки водителя
+    за соседние дни (поездку можно оформить задним числом)."""
+    vid, did = vehicle["id"], driver["id"]
+    if vid and db.get(Retired, ("vehicle", vid)):
+        vehicle = {**vehicle, "active": False}
+    if did and db.get(Retired, ("driver", did)):
+        driver = {**driver, "active": False}
+    state = init_state(db, vehicle) if vid else None
+    vehicle_trip = active_trip(db, Trip.vehicle_id, vid)
+    driver_trip = active_trip(db, Trip.driver_id, did)
+    last_vehicle_finish = db.scalar(select(func.max(Trip.finished_at)).where(Trip.vehicle_id == vid))
+    last_driver_finish = db.scalar(select(func.max(Trip.finished_at)).where(Trip.driver_id == did))
+
+    def bookings_of(column, value):
+        query = select(Booking).where(column == value, Booking.status == "assigned")
+        if exclude_booking:
+            query = query.where(Booking.id != exclude_booking)
+        return db.scalars(query).all()
+
+    def busy(items, trip):
+        result = [Busy(b.planned_start, b.planned_end, f"заявка №{b.id} ({b.client_name})") for b in items]
+        if trips_are_busy and trip is not None:
+            result.append(Busy(trip.started_at, expected_end(trip, now), f"поездка №{trip.id}"))
+        return result
+
+    driver_bookings = bookings_of(Booking.driver_id, did)
+    around = around or now
+    recent_trips = db.scalars(select(Trip).where(
+        Trip.driver_id == did, Trip.started_at > around - timedelta(days=2),
+        Trip.started_at < around + timedelta(days=3))).all()
+    driver_work = [(t.started_at, t.finished_at or expected_end(t, now)) for t in recent_trips]
+    driver_work += [(b.planned_start, b.planned_end) for b in driver_bookings]
+
+    return Situation(
+        vehicle=vehicle, driver=driver,
+        vehicle_trip=vehicle_trip, driver_trip=driver_trip,
+        vehicle_free_from=max(filter(None, [last_vehicle_finish, state.free_from if state else None]),
+                              default=None),
+        driver_free_from=last_driver_finish,
+        blocks=[block.reason for block in db.scalars(select(Block).where(
+            Block.vehicle_id == vid, Block.cleared_at.is_(None))).all()],
+        km_since_to=state.km_since_to if state else 0.0,
+        last_to_at=state.last_to_at if state else None,
+        vehicle_busy=busy(bookings_of(Booking.vehicle_id, vid), vehicle_trip),
+        driver_busy=busy(driver_bookings, driver_trip),
+        driver_work=driver_work,
+    )
+
+
+def trip_event_data(trip: Trip, by: str, **extra) -> dict:
     return {
         "trip_id": trip.id,
+        "booking_id": trip.booking_id,
         "vehicle_id": trip.vehicle_id,
         "vehicle_plate": trip.vehicle_plate,
         "driver_id": trip.driver_id,
         "driver_name": trip.driver_name,
+        "purpose": trip.purpose,
         "started_at": trip.started_at.isoformat(),
+        "planned_end": trip.planned_end.isoformat() if trip.planned_end else None,
         "finished_at": trip.finished_at.isoformat() if trip.finished_at else None,
         "distance_km": trip.distance_km,
+        "odometer_start": trip.odometer_start,
+        "odometer_end": trip.odometer_end,
+        "medic": trip.medic,
+        "inspector": trip.inspector,
+        "defect": trip.defect,
+        "by": by,
+        **extra,
     }
 
 
-def last_trip(db: Session, column, value) -> Trip | None:
-    query = select(Trip).where(column == value).order_by(Trip.started_at.desc()).limit(1)
-    return db.scalar(query)
+def booking_event_data(booking: Booking, by: str | None, **extra) -> dict:
+    return {
+        "booking_id": booking.id,
+        "client_name": booking.client_name,
+        "client_phone": booking.client_phone,
+        "purpose": booking.purpose,
+        "category": booking.category,
+        "planned_start": booking.planned_start.isoformat(),
+        "planned_end": booking.planned_end.isoformat(),
+        "vehicle_id": booking.vehicle_id,
+        "vehicle_plate": booking.vehicle_plate,
+        "driver_id": booking.driver_id,
+        "driver_name": booking.driver_name,
+        "status": booking.status,
+        "cancel_reason": booking.cancel_reason,
+        "by": by,
+        **extra,
+    }
+
+
+def create_trip(db: Session, vehicle: dict, driver: dict, purpose: str, moment: datetime,
+                planned_end: datetime, user: str, checks, booking: Booking | None = None) -> Trip:
+    state = init_state(db, vehicle)
+    trip = Trip(
+        vehicle_id=vehicle["id"], vehicle_plate=vehicle["plate"],
+        driver_id=driver["id"], driver_name=driver["full_name"],
+        booking_id=booking.id if booking else None,
+        purpose=purpose, started_at=moment, planned_end=planned_end, created_by=user,
+        odometer_start=state.odometer, medic=checks.medic.strip(), inspector=checks.inspector.strip(),
+    )
+    db.add(trip)
+    try:
+        db.flush()  # получаем номер поездки
+    except IntegrityError:
+        # Сработал уникальный индекс: параллельный запрос успел раньше
+        db.rollback()
+        raise HTTPException(409, "Машина или водитель только что были назначены в другую поездку")
+    if booking is not None:
+        booking.status = "in_progress"
+        booking.trip_id = trip.id
+    add_event(db, OutboxEvent, "trip.started", trip_event_data(trip, user))
+    return trip
 
 
 @app.get("/health")
@@ -61,9 +332,12 @@ def health():
     return {"status": "ok", "service": "trips"}
 
 
+# ---------- Поездки ----------
+
 @app.get("/trips", response_model=list[TripOut])
 def list_trips(status: str | None = None, vehicle_id: int | None = None,
-               driver_id: int | None = None, db: Session = Depends(get_db)):
+               driver_id: int | None = None, booking_id: int | None = None,
+               db: Session = Depends(get_db)):
     query = select(Trip).order_by(Trip.started_at.desc())
     if status:
         query = query.where(Trip.status == status)
@@ -71,71 +345,375 @@ def list_trips(status: str | None = None, vehicle_id: int | None = None,
         query = query.where(Trip.vehicle_id == vehicle_id)
     if driver_id:
         query = query.where(Trip.driver_id == driver_id)
-    return db.scalars(query).all()
-
-
-@app.get("/status")
-def current_status(db: Session = Depends(get_db)):
-    """Кто сейчас занят: машины в поездке или без обслуживания, водители в поездке."""
-    vehicles, drivers = {}, {}
-    for trip in db.scalars(select(Trip).where(Trip.status == "active")):
-        vehicles[trip.vehicle_id] = "on_trip"
-        drivers[trip.driver_id] = "on_trip"
-    not_serviced = select(Trip).where(Trip.status == "finished", Trip.serviced_at.is_(None))
-    for trip in db.scalars(not_serviced):
-        vehicles.setdefault(trip.vehicle_id, "needs_service")
-    return {"vehicles": vehicles, "drivers": drivers}
+    if booking_id:
+        query = query.where(Trip.booking_id == booking_id)
+    return [trip_out(trip) for trip in db.scalars(query).all()]
 
 
 @app.post("/trips", response_model=TripOut, status_code=201)
 def start_trip(body: TripStart, x_user: str = Header(default="unknown"),
                db: Session = Depends(get_db)):
+    """Срочная поездка без заявки клиента. Она тоже не может налезть на чужие брони."""
     moment = to_utc(body.at)
+    planned_end = to_utc(body.planned_end)
     vehicle = fleet_client.get_vehicle(body.vehicle_id)
     driver = fleet_client.get_driver(body.driver_id)
 
-    problem = rules.check_trip_start(
-        vehicle, driver,
-        last_vehicle_trip=last_trip(db, Trip.vehicle_id, body.vehicle_id),
-        last_driver_trip=last_trip(db, Trip.driver_id, body.driver_id),
-        moment=moment,
-    )
+    lock(db, vehicle["id"], driver["id"])
+    situation = build_situation(db, vehicle, driver, now_utc(), around=moment)
+    problem = (rules.check_trip_start(situation, moment, planned_end)
+               or rules.check_prechecks(body.medic, body.inspector)
+               or maintenance_problem(vehicle))
     if problem:
         raise HTTPException(409, problem)
 
-    trip = Trip(
-        vehicle_id=vehicle["id"], vehicle_plate=vehicle["plate"],
-        driver_id=driver["id"], driver_name=driver["full_name"],
-        purpose=body.purpose, started_at=moment, created_by=x_user,
-    )
-    db.add(trip)
-    try:
-        db.flush()  # получаем номер поездки
-        add_event(db, OutboxEvent, "trip.started", trip_event_data(trip))
-        db.commit()
-    except IntegrityError:
-        # Сработал уникальный индекс: параллельный запрос успел раньше
-        db.rollback()
-        raise HTTPException(409, "Машина или водитель только что были назначены в другую поездку")
-    return trip
+    trip = create_trip(db, vehicle, driver, body.purpose, moment, planned_end, x_user, body)
+    db.commit()
+    return trip_out(trip)
 
 
 @app.post("/trips/{trip_id}/finish", response_model=TripOut)
-def finish_trip(trip_id: int, body: TripFinish, db: Session = Depends(get_db)):
+def finish_trip(trip_id: int, body: TripFinish, x_user: str = Header(default="unknown"),
+                db: Session = Depends(get_db)):
     trip = db.get(Trip, trip_id, with_for_update=True)
     if trip is None:
         raise HTTPException(404, "Поездка не найдена")
 
     moment = to_utc(body.at)
-    problem = rules.check_trip_finish(trip, moment)
+    if body.odometer_km is not None:
+        if trip.odometer_start is None:
+            raise HTTPException(409, "У этой поездки не записан одометр при выезде, укажите пробег")
+        distance = body.odometer_km - trip.odometer_start
+    elif body.distance_km is not None and trip.odometer_start is None:
+        distance = body.distance_km
+    else:
+        raise HTTPException(409, "Укажите показание одометра при возвращении")
+    problem = rules.check_trip_finish(trip, moment, distance)
     if problem:
         raise HTTPException(409, problem)
+    lock(db, trip.vehicle_id)
 
     trip.status = "finished"
     trip.finished_at = moment
-    trip.distance_km = body.distance_km
-    # БП-3: по этому событию сервис обслуживания создаст заявку.
+    trip.distance_km = round(distance, 1)
+    if trip.odometer_start is not None:
+        trip.odometer_end = trip.odometer_start + distance
+    trip.defect = body.defect
+    trip.finished_by = x_user
+
+    state = vehicle_state(db, trip.vehicle_id)
+    state.km_since_to = (state.km_since_to or 0.0) + distance
+    if trip.odometer_end is not None:
+        state.odometer = max(state.odometer or 0.0, trip.odometer_end)
+    if body.defect:
+        # БП-3: о неисправности сообщили - машину нельзя выпускать до ремонта.
+        # Блокировка ставится сразу здесь, не дожидаясь сервиса обслуживания.
+        db.add(Block(vehicle_id=trip.vehicle_id, kind="defect", trip_id=trip.id,
+                     reason=f"После поездки №{trip.id} водитель сообщил о неисправности: {body.defect}"))
+
+    # Справочник нужен только чтобы узнать срок ТО по дате. Если он недоступен,
+    # поездка всё равно закрывается (НФТ-3), а срок проверится при следующем выпуске.
+    vehicle = fleet_client.try_get_vehicle(trip.vehicle_id) or {}
+    needs_to = rules.needs_to_soon(state.km_since_to, vehicle, state.last_to_at, moment)
+    if needs_to:
+        state.to_requested_at = state.to_requested_at or now_utc()
+
+    if trip.booking_id:
+        booking = db.get(Booking, trip.booking_id, with_for_update=True)
+        if booking is not None and booking.status == "in_progress":
+            booking.status = "completed"
+
+    # По этому событию сервис обслуживания создаст заявку на ремонт и (или) ТО.
     # Поездка и событие сохраняются одной транзакцией.
-    add_event(db, OutboxEvent, "trip.finished", trip_event_data(trip))
+    add_event(db, OutboxEvent, "trip.finished", trip_event_data(
+        trip, x_user, needs_to=needs_to, km_since_to=round(state.km_since_to, 1),
+        late_minutes=late_minutes(trip, moment)))
     db.commit()
-    return trip
+    return trip_out(trip)
+
+
+# ---------- Состояние машин и водителей ----------
+
+@app.get("/status")
+def current_status(db: Session = Depends(get_db)):
+    """Для экрана «Машины»: кто в поездке, какие машины не допущены, когда ТО."""
+    now = now_utc()
+    vehicles, drivers = {}, {}
+    for trip in db.scalars(select(Trip).where(Trip.status == "active")):
+        info = {"trip_id": trip.id, "planned_end": format_local(trip.planned_end) if trip.planned_end else None,
+                "late_minutes": late_minutes(trip, now)}
+        vehicles[trip.vehicle_id] = {"on_trip": info}
+        drivers[trip.driver_id] = {"on_trip": info}
+
+    for vehicle in fleet_client.list_vehicles():
+        state = init_state(db, vehicle)
+        blocks = db.scalars(select(Block).where(Block.vehicle_id == vehicle["id"],
+                                                Block.cleared_at.is_(None))).all()
+        situation = Situation(vehicle=vehicle, driver={}, blocks=[b.reason for b in blocks],
+                              km_since_to=state.km_since_to if state else 0.0,
+                              last_to_at=state.last_to_at if state else None)
+        due = rules.to_due_date(vehicle, situation.last_to_at)
+        vehicles.setdefault(vehicle["id"], {}).update({
+            "odometer": round(state.odometer or 0.0, 1),
+            "problems": rules.technical_problems(situation, now),
+            "km_since_to": round(situation.km_since_to, 1),
+            "km_to_next_to": round(rules.TO_INTERVAL_KM - situation.km_since_to, 1),
+            "to_due_date": due.isoformat() if due else None,
+            "to_soon": rules.needs_to_soon(situation.km_since_to, vehicle, situation.last_to_at, now),
+        })
+    return {"vehicles": vehicles, "drivers": drivers}
+
+
+def in_use(db: Session, kind: str, item_id: int) -> tuple[Trip | None, list[Booking]]:
+    trip_column, booking_column = ((Trip.vehicle_id, Booking.vehicle_id) if kind == "vehicle"
+                                   else (Trip.driver_id, Booking.driver_id))
+    trip = active_trip(db, trip_column, item_id)
+    bookings = db.scalars(select(Booking).where(
+        booking_column == item_id, Booking.status == "assigned", Booking.planned_end > now_utc())).all()
+    return trip, bookings
+
+
+@app.post("/usage/retire")
+def retire(kind: str, item_id: int, label: str, db: Session = Depends(get_db)):
+    """БП-14: справочник списывает машину или увольняет водителя только через эту проверку."""
+    if kind not in ("vehicle", "driver"):
+        raise HTTPException(400, "kind: vehicle или driver")
+    lock(db, item_id if kind == "vehicle" else None, item_id if kind == "driver" else None)
+    trip, bookings = in_use(db, kind, item_id)
+    if trip:
+        raise HTTPException(409, f"Нельзя {label}: идёт поездка №{trip.id}")
+    if bookings:
+        numbers = ", ".join(f"№{b.id}" for b in bookings)
+        raise HTTPException(409, f"Нельзя {label}: есть назначенные заявки клиентов {numbers}. "
+                                 "Сначала переназначьте их")
+    db.merge(Retired(kind=kind, item_id=item_id))
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/usage/restore")
+def restore(kind: str, item_id: int, db: Session = Depends(get_db)):
+    row = db.get(Retired, (kind, item_id))
+    if row:
+        db.delete(row)
+        db.commit()
+    return {"ok": True}
+
+
+# ---------- Заявки клиентов ----------
+
+def booking_out(booking: Booking, situation: Situation | None, now: datetime) -> BookingOut:
+    result = BookingOut.model_validate(booking)
+    if booking.status == "assigned":
+        result.warnings = rules.booking_warnings(situation, booking.planned_start, now, booking.planned_end)
+    elif booking.status == "new" and booking.planned_start < now + timedelta(hours=2):
+        result.warnings = ["Скоро начало, а машина и водитель не назначены"]
+    return result
+
+
+def find_booking(db: Session, booking_id: int) -> Booking:
+    booking = db.get(Booking, booking_id, with_for_update=True)
+    if booking is None:
+        raise HTTPException(404, "Заявка не найдена")
+    return booking
+
+
+def assign(db: Session, booking: Booking, vehicle_id: int, driver_id: int):
+    """Закрепляет за заявкой машину и водителя, проверив занятость (БП-12) и правила."""
+    vehicle = fleet_client.get_vehicle(vehicle_id)
+    driver = fleet_client.get_driver(driver_id)
+    lock(db, vehicle_id, driver_id)
+    situation = build_situation(db, vehicle, driver, now_utc(), exclude_booking=booking.id,
+                                trips_are_busy=True, around=booking.planned_start)
+    problem = rules.check_assignment(situation, booking.category, booking.planned_start, booking.planned_end)
+    if problem:
+        raise HTTPException(409, problem)
+    booking.vehicle_id, booking.vehicle_plate = vehicle["id"], vehicle["plate"]
+    booking.driver_id, booking.driver_name = driver["id"], driver["full_name"]
+    booking.status = "assigned"
+
+
+@app.get("/bookings", response_model=list[BookingOut])
+def list_bookings(status: str | None = None, vehicle_id: int | None = None, driver_id: int | None = None,
+                  date_from: str | None = None, date_to: str | None = None,
+                  db: Session = Depends(get_db)):
+    expire_bookings(db, now_utc())
+    db.commit()
+    query = select(Booking).order_by(Booking.planned_start)
+    if status:
+        query = query.where(Booking.status.in_(status.split(",")))
+    if vehicle_id:
+        query = query.where(Booking.vehicle_id == vehicle_id)
+    if driver_id:
+        query = query.where(Booking.driver_id == driver_id)
+    if date_from:
+        query = query.where(Booking.planned_end > to_utc(datetime.fromisoformat(date_from)))
+    if date_to:
+        query = query.where(Booking.planned_start < to_utc(datetime.fromisoformat(date_to) + timedelta(days=1)))
+    bookings = db.scalars(query).all()
+
+    now = now_utc()
+    # Предупреждения считаются по свежим данным справочника; если он недоступен - без них
+    try:
+        vehicles = {v["id"]: v for v in fleet_client.list_vehicles()} if bookings else {}
+        drivers = {d["id"]: d for d in fleet_client.list_drivers()} if bookings else {}
+    except HTTPException:
+        vehicles, drivers = {}, {}
+    result = []
+    for booking in bookings:
+        situation = None
+        if booking.status == "assigned" and booking.vehicle_id in vehicles and booking.driver_id in drivers:
+            situation = build_situation(db, vehicles[booking.vehicle_id], drivers[booking.driver_id], now,
+                                        exclude_booking=booking.id)
+        result.append(booking_out(booking, situation, now))
+    return result
+
+
+@app.post("/bookings", response_model=BookingOut, status_code=201)
+def create_booking(body: BookingCreate, x_user: str = Header(default="unknown"),
+                   db: Session = Depends(get_db)):
+    """ФТ-14: клиент позвонил и записал перевозку на время."""
+    start, end = to_utc(body.planned_start), to_utc(body.planned_end)
+    problem = rules.check_booking_time(start, end, now_utc())
+    if problem:
+        raise HTTPException(409, problem)
+    if (body.vehicle_id is None) != (body.driver_id is None):
+        raise HTTPException(409, "Назначьте сразу и машину, и водителя или пока никого")
+
+    booking = Booking(client_name=body.client_name.strip(), client_phone=body.client_phone.strip(),
+                      purpose=body.purpose.strip(), category=body.category,
+                      planned_start=start, planned_end=end, status="new", created_by=x_user)
+    if body.vehicle_id is not None:
+        assign(db, booking, body.vehicle_id, body.driver_id)  # до записи: отказ не займёт номер
+    db.add(booking)
+    db.flush()
+    add_event(db, OutboxEvent, "booking.created", booking_event_data(booking, x_user))
+    db.commit()
+    return booking_out(booking, None, now_utc())
+
+
+@app.patch("/bookings/{booking_id}", response_model=BookingOut)
+def update_booking(booking_id: int, body: BookingUpdate, x_user: str = Header(default="unknown"),
+                   db: Session = Depends(get_db)):
+    """ФТ-15: перенос времени, смена машины или водителя, правка данных клиента."""
+    booking = find_booking(db, booking_id)
+    if booking.status not in ("new", "assigned"):
+        raise HTTPException(409, "Менять можно только заявку, по которой машина ещё не выехала")
+
+    changes = []
+    for field in ("client_name", "client_phone", "purpose"):
+        value = getattr(body, field)
+        if value is not None and value.strip() != getattr(booking, field):
+            setattr(booking, field, value.strip())
+            changes.append(field)
+
+    time_changed = False
+    if body.planned_start is not None or body.planned_end is not None:
+        start = to_utc(body.planned_start) if body.planned_start else booking.planned_start
+        end = to_utc(body.planned_end) if body.planned_end else booking.planned_end
+        if (start, end) != (booking.planned_start, booking.planned_end):
+            problem = rules.check_booking_time(start, end, now_utc(), start_changed=start != booking.planned_start)
+            if problem:
+                raise HTTPException(409, problem)
+            booking.planned_start, booking.planned_end = start, end
+            time_changed = True
+            changes.append("time")
+    if body.category is not None and body.category != booking.category:
+        booking.category = body.category
+        time_changed = True  # категорию тоже надо перепроверить
+        changes.append("category")
+
+    if body.unassign:
+        booking.vehicle_id = booking.vehicle_plate = booking.driver_id = booking.driver_name = None
+        booking.status = "new"
+        changes.append("unassigned")
+    elif body.vehicle_id is not None or body.driver_id is not None:
+        vehicle_id = body.vehicle_id or booking.vehicle_id
+        driver_id = body.driver_id or booking.driver_id
+        if not vehicle_id or not driver_id:
+            raise HTTPException(409, "Назначьте и машину, и водителя")
+        assign(db, booking, vehicle_id, driver_id)
+        changes.append("assigned")
+    elif booking.status == "assigned" and time_changed:
+        # Перенесли время - проверяем, свободны ли те же машина и водитель
+        assign(db, booking, booking.vehicle_id, booking.driver_id)
+
+    if not changes:
+        return booking_out(booking, None, now_utc())
+    booking.updated_by, booking.updated_at = x_user, now_utc()
+    add_event(db, OutboxEvent, "booking.updated", booking_event_data(booking, x_user, changes=changes))
+    db.commit()
+    return booking_out(booking, None, now_utc())
+
+
+@app.post("/bookings/{booking_id}/cancel", response_model=BookingOut)
+def cancel_booking(booking_id: int, body: BookingCancel, x_user: str = Header(default="unknown"),
+                   db: Session = Depends(get_db)):
+    """ФТ-16: клиент отказался или заявку нельзя выполнить. Причина обязательна."""
+    booking = find_booking(db, booking_id)
+    if booking.status not in ("new", "assigned"):
+        raise HTTPException(409, "Отменить можно только заявку, по которой машина ещё не выехала")
+    booking.status = "cancelled"
+    booking.cancel_reason = body.reason.strip()
+    booking.updated_by, booking.updated_at = x_user, now_utc()
+    add_event(db, OutboxEvent, "booking.cancelled", booking_event_data(booking, x_user))
+    db.commit()
+    return booking_out(booking, None, now_utc())
+
+
+@app.post("/bookings/{booking_id}/start", response_model=TripOut, status_code=201)
+def start_booking(booking_id: int, body: BookingStart, x_user: str = Header(default="unknown"),
+                  db: Session = Depends(get_db)):
+    """ФТ-17: машина выезжает по заявке. Все правила выпуска проверяются заново."""
+    moment = to_utc(body.at)
+    booking = find_booking(db, booking_id)
+    problem = rules.check_booking_start(booking, moment)
+    if problem:
+        raise HTTPException(409, problem)
+    vehicle = fleet_client.get_vehicle(booking.vehicle_id)
+    driver = fleet_client.get_driver(booking.driver_id)
+
+    lock(db, vehicle["id"], driver["id"])
+    situation = build_situation(db, vehicle, driver, now_utc(), exclude_booking=booking.id, around=moment)
+    problem = (rules.check_trip_start(situation, moment, booking.planned_end)
+               or rules.check_prechecks(body.medic, body.inspector)
+               or maintenance_problem(vehicle))
+    if problem:
+        raise HTTPException(409, problem)
+
+    trip = create_trip(db, vehicle, driver, f"Заявка №{booking.id}: {booking.purpose}",
+                       moment, booking.planned_end, x_user, body, booking=booking)
+    db.commit()
+    return trip_out(trip)
+
+
+@app.get("/availability")
+def availability(start: datetime, end: datetime, category: str,
+                 exclude_booking: int | None = None, db: Session = Depends(get_db)):
+    """Подбор: какие машины и водители свободны на [start, end) для категории."""
+    start, end, now = to_utc(start), to_utc(end), now_utc()
+    problem = rules.check_interval(start, end, "заявки")
+    if problem:
+        raise HTTPException(400, problem)
+    category = category.upper()
+    nobody = {"id": 0, "full_name": "-", "active": True, "categories": [category]}
+    any_car = {"id": 0, "plate": "-", "active": True, "category": category}
+
+    free_vehicles = []
+    for vehicle in fleet_client.list_vehicles():
+        if not vehicle["active"] or vehicle["category"] != category or db.get(Retired, ("vehicle", vehicle["id"])):
+            continue
+        s = build_situation(db, vehicle, nobody, now, exclude_booking, trips_are_busy=True, around=start)
+        clash = rules.first_overlap(s.vehicle_busy, start, end)
+        if clash is None:
+            free_vehicles.append({**vehicle, "warnings": rules.technical_problems(s, max(start, now))})
+
+    free_drivers = []
+    for driver in fleet_client.list_drivers():
+        if not driver["active"] or category not in driver["categories"] or db.get(Retired, ("driver", driver["id"])):
+            continue
+        s = build_situation(db, any_car, driver, now, exclude_booking, trips_are_busy=True, around=start)
+        if (rules.first_overlap(s.driver_busy, start, end) is None and not rules.check_driving_hours(s, start, end)
+                and not rules.license_problem(driver, end)):
+            free_drivers.append(driver)
+    return {"vehicles": free_vehicles, "drivers": free_drivers}

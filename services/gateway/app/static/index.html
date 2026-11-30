@@ -12,13 +12,13 @@
 <section id="login-screen" class="login">
   <form id="login-form" class="card">
     <h1>АСУ «Автопарк»</h1>
-    <label>Пользователь
-      <select id="login-name">
-        <option value="dispatcher">Диспетчер</option>
-        <option value="mechanic">Механик</option>
-        <option value="admin">Администратор</option>
-        <option value="manager">Руководитель</option>
-      </select>
+    <label>Логин
+      <input id="login-name" list="login-list" required autocomplete="username">
+      <datalist id="login-list">
+        <option value="dispatcher"></option><option value="dispatcher2"></option>
+        <option value="mechanic"></option><option value="mechanic2"></option>
+        <option value="admin"></option><option value="manager"></option>
+      </datalist>
     </label>
     <label>Пароль
       <input id="login-password" type="password" required autocomplete="current-password">
@@ -34,10 +34,12 @@
   <header>
     <strong>АСУ «Автопарк»</strong>
     <nav id="tabs">
-      <button data-tab="vehicles" class="active">Машины</button>
-      <button data-tab="drivers">Водители</button>
+      <button data-tab="bookings">Заявки клиентов</button>
       <button data-tab="trips">Поездки</button>
+      <button data-tab="vehicles">Машины</button>
+      <button data-tab="drivers">Водители</button>
       <button data-tab="orders">Обслуживание</button>
+      <button data-tab="journal">Журнал</button>
       <button data-tab="reports" data-role="manager">Отчёты</button>
     </nav>
     <span id="user-name"></span>
@@ -47,69 +49,208 @@
   <div id="message" class="message" hidden></div>
 
   <main>
-    <!-- Машины -->
-    <div id="tab-vehicles" class="tab">
-      <form id="vehicle-form" class="row" data-role="admin">
-        <input name="plate" placeholder="Госномер" required>
-        <input name="model" placeholder="Модель" required>
-        <select name="category">
-          <option value="B">B — легковая</option>
-          <option value="C">C — грузовая</option>
-          <option value="D">D — автобус</option>
-        </select>
-        <button type="submit">Добавить машину</button>
+    <!-- Заявки клиентов -->
+    <div id="tab-bookings" class="tab" hidden>
+      <form id="booking-form" class="panel" data-role="dispatcher">
+        <h3>Новая заявка (позвонил клиент)</h3>
+        <div class="row">
+          <input name="client_name" placeholder="Клиент: ФИО или организация" required>
+          <input name="client_phone" placeholder="Телефон" required>
+          <input name="purpose" placeholder="Что и куда везти" required size="32">
+        </div>
+        <div class="row">
+          <label>Нужна машина
+            <select name="category" id="booking-category">
+              <option value="B">B, легковая</option>
+              <option value="C">C, грузовая</option>
+              <option value="D">D, автобус</option>
+            </select>
+          </label>
+          <label>С <input name="planned_start" id="booking-start" type="datetime-local" required></label>
+          <label>По <input name="planned_end" id="booking-end" type="datetime-local" required></label>
+        </div>
+        <div class="row">
+          <select name="vehicle_id" id="booking-vehicle"><option value="">Машина: назначить позже</option></select>
+          <select name="driver_id" id="booking-driver"><option value="">Водитель: назначить позже</option></select>
+          <button type="button" class="secondary" id="booking-suggest">Показать свободных на это время</button>
+          <button type="submit">Записать заявку</button>
+        </div>
+        <p class="hint">Система не даст назначить машину или водителя, которые в это время уже заняты.</p>
       </form>
+      <div class="row">
+        <label>Показать
+          <select id="booking-filter-status" data-reload="bookings">
+            <option value="new,assigned,in_progress">ожидают и выполняются</option>
+            <option value="new">без машины</option>
+            <option value="assigned">назначены</option>
+            <option value="completed">выполнены</option>
+            <option value="cancelled">отменены</option>
+            <option value="expired">не выполнены (время вышло)</option>
+            <option value="">все</option>
+          </select>
+        </label>
+        <label>На дату <input type="date" id="booking-filter-date" data-reload="bookings"></label>
+      </div>
       <table>
-        <thead><tr><th>Госномер</th><th>Модель</th><th>Категория</th><th>Состояние</th><th></th></tr></thead>
+        <thead><tr><th>№</th><th>Клиент</th><th>Что везти</th><th>Время</th><th>Машина и водитель</th>
+          <th>Состояние</th><th></th></tr></thead>
+        <tbody id="bookings-body"></tbody>
+      </table>
+    </div>
+
+    <!-- Поездки -->
+    <div id="tab-trips" class="tab" hidden>
+      <form id="trip-form" class="panel" data-role="dispatcher">
+        <h3>Срочная поездка без заявки</h3>
+        <div class="row">
+          <select name="vehicle_id" id="trip-vehicle" required></select>
+          <select name="driver_id" id="trip-driver" required></select>
+          <input name="purpose" placeholder="Цель поездки" required>
+        </div>
+        <div class="row">
+          <label>Выезд <input name="at" type="datetime-local" title="Пусто: сейчас"></label>
+          <label>Вернётся до <input name="planned_end" type="datetime-local" required></label>
+        </div>
+        <div class="row">
+          <input name="medic" placeholder="Медосмотр провёл (ФИО)" required>
+          <input name="inspector" placeholder="Техосмотр провёл (ФИО)" required>
+          <button type="submit">Выпустить в поездку</button>
+        </div>
+        <p class="hint">Пустое время выезда означает «сейчас». Поездка не должна налезать на заявки клиентов. Без предрейсовых осмотров на линию не выпускают.</p>
+      </form>
+      <div class="row filters">
+        <label>Состояние
+          <select id="trip-filter-status" data-reload="trips">
+            <option value="">все</option><option value="active">в поездке</option><option value="finished">завершены</option>
+          </select>
+        </label>
+        <label>Машина <select id="trip-filter-vehicle" data-reload="trips"></select></label>
+        <label>Водитель <select id="trip-filter-driver" data-reload="trips"></select></label>
+      </div>
+      <table>
+        <thead><tr><th>№</th><th>Машина</th><th>Водитель</th><th>Цель</th><th>Выезд</th>
+          <th>План / факт возвращения</th><th>Пробег, км</th><th>Замечания</th><th>Выпустил / принял</th><th></th></tr></thead>
+        <tbody id="trips-body"></tbody>
+      </table>
+    </div>
+
+    <!-- Машины -->
+    <div id="tab-vehicles" class="tab" hidden>
+      <form id="vehicle-form" class="panel" data-role="admin">
+        <h3>Поставить машину на учёт</h3>
+        <div class="row">
+          <input name="plate" placeholder="Госномер" required>
+          <input name="model" placeholder="Модель" required>
+          <select name="category">
+            <option value="B">B, легковая</option>
+            <option value="C">C, грузовая</option>
+            <option value="D">D, автобус</option>
+          </select>
+          <label>Последнее ТО <input name="last_to_date" type="date" title="Пусто: сегодня"></label>
+          <label>Одометр, км <input name="odometer_km" type="number" min="0" step="1" value="0" style="width: 110px"></label>
+          <label>Одометр на последнем ТО <input name="last_to_odometer_km" type="number" min="0" step="1" style="width: 110px" title="Пусто: ТО на текущем пробеге"></label>
+          <button type="submit">Добавить машину</button>
+        </div>
+      </form>
+      <div class="row filters">
+        <label>Категория
+          <select id="vehicle-filter" data-reload="vehicles">
+            <option value="">все</option><option value="B">B</option><option value="C">C</option><option value="D">D</option>
+          </select>
+        </label>
+      </div>
+      <table>
+        <thead><tr><th>Госномер</th><th>Модель</th><th>Категория</th><th>Состояние</th><th>Плановое ТО</th><th></th></tr></thead>
         <tbody id="vehicles-body"></tbody>
       </table>
     </div>
 
     <!-- Водители -->
     <div id="tab-drivers" class="tab" hidden>
-      <form id="driver-form" class="row" data-role="admin">
-        <input name="full_name" placeholder="ФИО" required>
-        <input name="license_number" placeholder="Номер удостоверения" required>
-        <label class="check"><input type="checkbox" name="cat" value="B" checked> B</label>
-        <label class="check"><input type="checkbox" name="cat" value="C"> C</label>
-        <label class="check"><input type="checkbox" name="cat" value="D"> D</label>
-        <button type="submit">Добавить водителя</button>
+      <form id="driver-form" class="panel" data-role="admin">
+        <h3>Принять водителя</h3>
+        <div class="row">
+          <input name="full_name" placeholder="ФИО" required>
+          <input name="license_number" placeholder="Номер удостоверения" required>
+          <label class="check"><input type="checkbox" name="cat" value="B" checked> B</label>
+          <label class="check"><input type="checkbox" name="cat" value="C"> C</label>
+          <label class="check"><input type="checkbox" name="cat" value="D"> D</label>
+          <label>Права действуют до <input name="license_valid_until" type="date" required></label>
+          <button type="submit">Добавить водителя</button>
+        </div>
       </form>
+      <div class="row filters">
+        <label>Категория в правах
+          <select id="driver-filter" data-reload="drivers">
+            <option value="">все</option><option value="B">B</option><option value="C">C</option><option value="D">D</option>
+          </select>
+        </label>
+      </div>
       <table>
-        <thead><tr><th>ФИО</th><th>Удостоверение</th><th>Категории</th><th>Состояние</th><th></th></tr></thead>
+        <thead><tr><th>ФИО</th><th>Удостоверение</th><th>Категории</th><th>Права до</th><th>Состояние</th><th></th></tr></thead>
         <tbody id="drivers-body"></tbody>
-      </table>
-    </div>
-
-    <!-- Поездки -->
-    <div id="tab-trips" class="tab" hidden>
-      <form id="trip-form" class="row" data-role="dispatcher">
-        <select name="vehicle_id" id="trip-vehicle" required></select>
-        <select name="driver_id" id="trip-driver" required></select>
-        <input name="purpose" placeholder="Цель поездки" required>
-        <input name="at" type="datetime-local" title="Время выезда. Пусто — сейчас">
-        <button type="submit">Выпустить в поездку</button>
-      </form>
-      <table>
-        <thead><tr><th>№</th><th>Машина</th><th>Водитель</th><th>Цель</th><th>Выезд</th>
-          <th>Возвращение</th><th>Пробег, км</th><th>Обслужена</th><th></th></tr></thead>
-        <tbody id="trips-body"></tbody>
       </table>
     </div>
 
     <!-- Обслуживание -->
     <div id="tab-orders" class="tab" hidden>
       <p id="working-hours" class="hint"></p>
+      <form id="order-form" class="panel" data-role="mechanic">
+        <h3>Открыть заявку самому</h3>
+        <div class="row">
+          <select name="vehicle_id" id="order-vehicle" required></select>
+          <select name="kind">
+            <option value="repair">ремонт (машина не выезжает)</option>
+            <option value="to">плановое ТО</option>
+          </select>
+          <input name="reason" placeholder="Причина" required size="30">
+          <button type="submit">Открыть заявку</button>
+        </div>
+      </form>
       <div class="row" data-role="mechanic">
         <label>Время действия
-          <input id="order-at" type="datetime-local" title="Пусто — сейчас">
+          <input id="order-at" type="datetime-local" title="Пусто: сейчас">
         </label>
-        <span class="hint">Пусто — текущее время. Это время подставится при нажатии «Начать» или «Завершить».</span>
+        <span class="hint">Пусто: текущее время. Оно подставится при нажатии «Начать» или «Завершить».</span>
+      </div>
+      <div class="row filters">
+        <label>Состояние
+          <select id="order-filter-status" data-reload="orders">
+            <option value="waiting,in_progress">открытые</option>
+            <option value="waiting">ждут механика</option>
+            <option value="in_progress">в работе</option><option value="done">выполнены</option>
+            <option value="">все</option>
+          </select>
+        </label>
+        <label>Вид
+          <select id="order-filter-kind" data-reload="orders">
+            <option value="">все</option><option value="repair">ремонт</option><option value="to">плановое ТО</option>
+          </select>
+        </label>
       </div>
       <table>
-        <thead><tr><th>№</th><th>Машина</th><th>Состояние</th><th>Машина вернулась</th>
-          <th>Начато</th><th>Завершено</th><th>Механик</th><th></th></tr></thead>
+        <thead><tr><th>№</th><th>Машина</th><th>Вид и причина</th><th>Состояние</th><th>Открыта</th>
+          <th>Начато</th><th>Завершено</th><th>Начал / завершил</th><th></th></tr></thead>
         <tbody id="orders-body"></tbody>
+      </table>
+    </div>
+
+    <!-- Журнал -->
+    <div id="tab-journal" class="tab" hidden>
+      <div class="row filters">
+        <label>С <input type="date" id="journal-from" data-reload="journal"></label>
+        <label>По <input type="date" id="journal-to" data-reload="journal"></label>
+        <label>Что
+          <select id="journal-kind" data-reload="journal">
+            <option value="">всё</option><option value="booking">заявки клиентов</option>
+            <option value="trip">поездки</option><option value="maintenance">обслуживание</option>
+          </select>
+        </label>
+        <label>Заявка № <input type="number" id="journal-booking" min="1" style="width: 90px" data-reload="journal"></label>
+      </div>
+      <table>
+        <thead><tr><th>Когда</th><th>Кто</th><th>Что произошло</th></tr></thead>
+        <tbody id="journal-body"></tbody>
       </table>
     </div>
 
@@ -123,7 +264,7 @@
       <h2>Использование машин</h2>
       <table>
         <thead><tr><th>Машина</th><th>Поездок</th><th>Пробег, км</th><th>Часов в поездках</th>
-          <th>Часов ждала обслуживания</th><th>Часов на обслуживании</th><th>Загрузка, %</th></tr></thead>
+          <th>Часов простоя в ожидании ремонта</th><th>Часов у механика (календарно)</th><th>Загрузка от суток, %</th><th>Загрузка в рабочее время, %</th></tr></thead>
         <tbody id="report-vehicles-body"></tbody>
       </table>
       <h2>Рабочее время водителей</h2>
@@ -134,6 +275,57 @@
     </div>
   </main>
 </section>
+
+<!-- Окно: назначить машину и водителя, перенести заявку -->
+<dialog id="booking-dialog">
+  <form id="booking-edit-form" method="dialog">
+    <h3 id="booking-dialog-title">Заявка</h3>
+    <label>С <input name="planned_start" id="edit-start" type="datetime-local" required></label>
+    <label>По <input name="planned_end" id="edit-end" type="datetime-local" required></label>
+    <label>Машина <select name="vehicle_id" id="edit-vehicle"></select></label>
+    <label>Водитель <select name="driver_id" id="edit-driver"></select></label>
+    <p class="hint">В списках только свободные на это время. Поменяли время, нажмите «Обновить списки».</p>
+    <div class="buttons">
+      <button type="button" class="secondary" id="edit-suggest">Обновить списки</button>
+      <button type="button" class="secondary" id="edit-unassign">Снять назначение</button>
+      <button type="button" class="secondary" data-close>Закрыть</button>
+      <button type="submit" value="save">Сохранить</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Окно: приём машины из поездки -->
+<dialog id="finish-dialog">
+  <form id="finish-form" method="dialog">
+    <h3 id="finish-title">Принять машину</h3>
+    <label>Одометр при возвращении, км <input name="odometer_km" id="finish-odometer" type="number" min="0" step="1" required></label>
+    <p class="hint" id="finish-odometer-hint"></p>
+    <label>Время возвращения <input name="at" type="datetime-local" title="Пусто: сейчас"></label>
+    <label class="check"><input type="checkbox" id="finish-has-defect"> Водитель сообщил о неисправности</label>
+    <label id="finish-defect-label" hidden>Что не так
+      <textarea name="defect" rows="2" placeholder="Например: стучит подвеска справа"></textarea>
+    </label>
+    <p class="hint">Без замечаний машина сразу свободна. С неисправностью машина не выезжает, пока механик не отремонтирует.</p>
+    <div class="buttons">
+      <button type="button" class="secondary" data-close>Закрыть</button>
+      <button type="submit" value="save">Принять машину</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Окно: выпуск по заявке -->
+<dialog id="start-dialog">
+  <form id="start-form" method="dialog">
+    <h3 id="start-title">Выпуск на линию</h3>
+    <label>Время выезда <input name="at" type="datetime-local" title="Пусто: сейчас"></label>
+    <label>Предрейсовый медосмотр провёл (ФИО) <input name="medic" required></label>
+    <label>Предрейсовый техосмотр провёл (ФИО) <input name="inspector" required></label>
+    <div class="buttons">
+      <button type="button" class="secondary" data-close>Закрыть</button>
+      <button type="submit" value="save">Выпустить</button>
+    </div>
+  </form>
+</dialog>
 
 <script src="/static/app.js"></script>
 </body>

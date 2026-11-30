@@ -16,7 +16,7 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - name: Тесты каждого сервиса
         run: |
-          for service in trips maintenance reports; do
+          for service in gateway trips maintenance reports; do
             (cd services/$service && python -m pytest -q)
           done
 

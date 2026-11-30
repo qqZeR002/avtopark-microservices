@@ -3,35 +3,51 @@ left to right direction
 skinparam packageStyle rectangle
 skinparam shadowing false
 skinparam defaultFontName Arial
-title Диспетчер: работа с поездками
+title Диспетчер: заявки клиентов и поездки
 
 actor "Диспетчер" as Disp
+actor "Клиент" as Client
 actor "Сервис\nобслуживания" as Maint <<система>>
 
 rectangle "Сервис поездок" {
-  usecase "Выпустить машину в поездку" as Start
-  usecase "Проверить, что водитель\nсвободен (БП-1)" as CheckDriver
-  usecase "Проверить, что машина\nсвободна (БП-2)" as CheckVehicle
-  usecase "Проверить, что машина\nобслужена (БП-4)" as CheckService
-  usecase "Проверить категорию\nв правах (БП-6)" as CheckCategory
-  usecase "Отказать в выпуске\nс объяснением причины" as Refuse
-  usecase "Принять машину из поездки" as Finish
-  usecase "Записать время\nвозвращения и пробег" as Mileage
-  usecase "Создать заявку\nна обслуживание (БП-3)" as CreateOrder
-  usecase "Посмотреть список поездок" as List
+  usecase "Записать заявку:\nклиент, время, категория" as Book
+  usecase "Подобрать свободные\nмашины и водителей" as Suggest
+  usecase "Назначить машину\nи водителя" as Assign
+  usecase "Перенести заявку" as Move
+  usecase "Отменить заявку\nс причиной" as Cancel
+  usecase "Проверить занятость\nна это время (БП-12)" as CheckBusy
+  usecase "Выпустить по заявке" as StartBooking
+  usecase "Срочная поездка\nбез заявки" as StartUrgent
+  usecase "Проверить правила выпуска:\nБП-1, 2, 4, 6, 7, 8, 11, 12" as CheckRules
+  usecase "Отметить предрейсовые\nмедосмотр и техосмотр (БП-16)" as Prechecks
+  usecase "Распечатать путевой лист" as Waybill
+  usecase "Отказать с объяснением" as Refuse
+  usecase "Принять машину: одометр,\nвремя, замечания водителя" as Finish
+  usecase "Запретить выпуск\nпри неисправности (БП-3)" as Block
+  usecase "Пометить невыполненной,\nесли время прошло" as Expire
+  usecase "Предупредить об опоздании\nна следующую заявку" as Warn
 }
 
-Disp --> Start
+Client --> Book
+Disp --> Book
+Disp --> Assign
+Disp --> Move
+Disp --> Cancel
+Disp --> StartBooking
+Disp --> StartUrgent
 Disp --> Finish
-Disp --> List
 
-Start ..> CheckDriver : <<include>>
-Start ..> CheckVehicle : <<include>>
-Start ..> CheckService : <<include>>
-Start ..> CheckCategory : <<include>>
-Refuse ..> Start : <<extend>>
-
-Finish ..> Mileage : <<include>>
-Finish ..> CreateOrder : <<include>>
-CreateOrder --> Maint
+Assign ..> Suggest : <<include>>
+Assign ..> CheckBusy : <<include>>
+Move ..> CheckBusy : <<include>>
+StartBooking ..> CheckRules : <<include>>
+StartUrgent ..> CheckRules : <<include>>
+Refuse ..> CheckRules : <<extend>>
+StartBooking ..> Prechecks : <<include>>
+StartUrgent ..> Prechecks : <<include>>
+Disp --> Waybill
+Warn ..> Assign : <<extend>>
+Block ..> Finish : <<extend>>
+Expire ..> Book : <<extend>>
+Finish --> Maint : замечание /\nподходит ТО
 @enduml

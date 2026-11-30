@@ -5,6 +5,7 @@ skinparam shadowing false
 skinparam defaultFontName Arial
 title АСУ «Автопарк»: общая диаграмма вариантов использования
 
+actor "Клиент" as Client
 actor "Администратор" as Admin
 actor "Диспетчер" as Disp
 actor "Механик" as Mech
@@ -14,33 +15,43 @@ rectangle "АСУ «Автопарк»" {
   usecase "Войти в систему" as Login
   usecase "Вести справочник машин" as Vehicles
   usecase "Вести справочник водителей" as Drivers
-  usecase "Выпустить машину в поездку" as StartTrip
-  usecase "Принять машину из поездки" as FinishTrip
-  usecase "Провести обслуживание" as Service
-  usecase "Смотреть отчёт по машинам" as RepVehicles
-  usecase "Смотреть отчёт по водителям" as RepDrivers
-  usecase "Смотреть списки машин,\nпоездок и заявок" as View
+  usecase "Записать заявку клиента\nна время" as Booking
+  usecase "Назначить машину и водителя,\nперенести или отменить заявку" as Assign
+  usecase "Выпустить машину\n(по заявке или срочно)" as StartTrip
+  usecase "Принять машину\nи записать замечания" as FinishTrip
+  usecase "Отремонтировать машину\nили провести плановое ТО" as Service
+  usecase "Смотреть отчёты" as Reports
+  usecase "Смотреть журнал событий" as Journal
+  usecase "Смотреть списки машин,\nзаявок и поездок" as View
 }
 
+Client --> Booking : звонит
 Admin --> Vehicles
 Admin --> Drivers
+Disp --> Booking
+Disp --> Assign
 Disp --> StartTrip
 Disp --> FinishTrip
 Mech --> Service
-Boss --> RepVehicles
-Boss --> RepDrivers
+Boss --> Reports
 
 Admin --> View
 Disp --> View
 Mech --> View
 Boss --> View
+Admin --> Journal
+Disp --> Journal
+Mech --> Journal
+Boss --> Journal
 
 Vehicles ..> Login : <<include>>
 Drivers ..> Login : <<include>>
+Booking ..> Login : <<include>>
+Assign ..> Login : <<include>>
 StartTrip ..> Login : <<include>>
 FinishTrip ..> Login : <<include>>
 Service ..> Login : <<include>>
-RepVehicles ..> Login : <<include>>
-RepDrivers ..> Login : <<include>>
+Reports ..> Login : <<include>>
+Journal ..> Login : <<include>>
 View ..> Login : <<include>>
 @enduml

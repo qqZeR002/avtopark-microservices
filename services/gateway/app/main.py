@@ -18,6 +18,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .access import ALL_ROLES, allowed_roles
+
 JWT_SECRET = os.environ["JWT_SECRET"]
 TOKEN_HOURS = 8
 
@@ -36,22 +38,34 @@ SERVICE_NAMES = {
     "reports": "отчётов",
 }
 
-# Четыре пользователя, по одному на роль. Пароли приходят из переменных окружения.
-USERS = {
-    "admin": {"role": "admin", "name": "Администратор", "password": os.environ["ADMIN_PASSWORD"]},
-    "dispatcher": {"role": "dispatcher", "name": "Диспетчер", "password": os.environ["DISPATCHER_PASSWORD"]},
-    "mechanic": {"role": "mechanic", "name": "Механик", "password": os.environ["MECHANIC_PASSWORD"]},
-    "manager": {"role": "manager", "name": "Руководитель", "password": os.environ["MANAGER_PASSWORD"]},
-}
+def load_users() -> dict:
+    """У каждого сотрудника свой логин, чтобы в журнале было видно конкретного человека.
 
-ALL_ROLES = {"admin", "dispatcher", "mechanic", "manager"}
+    Основные четыре учётные записи - из *_PASSWORD, остальные - из USERS
+    в виде "логин:роль:пароль:ФИО" через точку с запятой."""
+    users = {
+        "admin": {"role": "admin", "name": os.getenv("ADMIN_NAME", "Администратор"),
+                  "password": os.environ["ADMIN_PASSWORD"]},
+        "dispatcher": {"role": "dispatcher", "name": os.getenv("DISPATCHER_NAME", "Диспетчер"),
+                       "password": os.environ["DISPATCHER_PASSWORD"]},
+        "mechanic": {"role": "mechanic", "name": os.getenv("MECHANIC_NAME", "Механик"),
+                     "password": os.environ["MECHANIC_PASSWORD"]},
+        "manager": {"role": "manager", "name": os.getenv("MANAGER_NAME", "Руководитель"),
+                    "password": os.environ["MANAGER_PASSWORD"]},
+    }
+    for item in os.getenv("USERS", "").split(";"):
+        if not item.strip():
+            continue
+        login, role, password, name = (part.strip() for part in item.split(":", 3))
+        if not login.isascii():
+            raise RuntimeError(f"Логин {login} должен быть латиницей")
+        if role not in ALL_ROLES:
+            raise RuntimeError(f"Неизвестная роль {role} у пользователя {login}")
+        users[login] = {"role": role, "name": name, "password": password}
+    return users
 
-# Кто может изменять данные в каждом сервисе
-WRITE_ROLES = {
-    "fleet": {"admin"},
-    "trips": {"dispatcher"},
-    "maintenance": {"mechanic"},
-}
+
+USERS = load_users()
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -62,14 +76,6 @@ http_client = httpx.AsyncClient(timeout=10)
 class LoginRequest(BaseModel):
     login: str
     password: str
-
-
-def allowed_roles(service: str, method: str) -> set[str]:
-    if service == "reports":
-        return {"manager"}
-    if method == "GET":
-        return ALL_ROLES
-    return WRITE_ROLES.get(service, set())
 
 
 def read_token(request: Request) -> dict:
@@ -97,6 +103,13 @@ def login(body: LoginRequest):
     return {"token": token, "login": body.login, "role": user["role"], "name": user["name"]}
 
 
+@app.get("/api/users")
+def users(request: Request):
+    """Логины и ФИО сотрудников, чтобы в журнале и таблицах показывать людей, а не логины."""
+    read_token(request)
+    return [{"login": login, "name": user["name"], "role": user["role"]} for login, user in USERS.items()]
+
+
 @app.get("/health")
 def gateway_health():
     return {"status": "ok", "service": "gateway"}
@@ -119,9 +132,12 @@ async def health():
 async def proxy(service: str, path: str, request: Request):
     if service not in SERVICES:
         raise HTTPException(404, "Такого раздела нет")
+    # "journal/../vehicles" прошёл бы проверку прав как журнал, а дошёл бы до отчётов
+    if any(part in (".", "..") for part in path.split("/")) or "\\" in path:
+        raise HTTPException(404, "Такого раздела нет")
 
     user = read_token(request)
-    if user["role"] not in allowed_roles(service, request.method):
+    if user["role"] not in allowed_roles(service, request.method, path):
         raise HTTPException(403, "Это действие недоступно для вашей роли")
 
     try:
