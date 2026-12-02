@@ -19,6 +19,8 @@ class TripFact(Base):
     vehicle_plate: Mapped[str] = mapped_column(String(20))
     driver_id: Mapped[int] = mapped_column(index=True)
     driver_name: Mapped[str] = mapped_column(String(150))
+    co_driver_id: Mapped[int | None] = mapped_column(index=True)  # второй водитель
+    co_driver_name: Mapped[str | None] = mapped_column(String(150))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     distance_km: Mapped[float | None] = mapped_column(Float)

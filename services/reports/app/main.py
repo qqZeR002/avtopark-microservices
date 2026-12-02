@@ -30,6 +30,8 @@ def handle_event(event: dict):
             fact.vehicle_plate = data["vehicle_plate"]
             fact.driver_id = data["driver_id"]
             fact.driver_name = data["driver_name"]
+            fact.co_driver_id = data.get("co_driver_id")
+            fact.co_driver_name = data.get("co_driver_name")
             fact.started_at = parse_time(data["started_at"])
             if data["finished_at"]:
                 fact.finished_at = parse_time(data["finished_at"])
@@ -64,6 +66,8 @@ async def lifespan(app: FastAPI):
     create_tables(upgrades=(
         "ALTER TABLE service_facts ADD COLUMN IF NOT EXISTS blocking BOOLEAN NOT NULL DEFAULT true",
         "ALTER TABLE journal ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ",
+        "ALTER TABLE trip_facts ADD COLUMN IF NOT EXISTS co_driver_id INTEGER",
+        "ALTER TABLE trip_facts ADD COLUMN IF NOT EXISTS co_driver_name VARCHAR(150)",
     ))
     start_consumer("reports.all-events", handle_event)
     yield

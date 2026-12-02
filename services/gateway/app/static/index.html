@@ -66,12 +66,21 @@
               <option value="D">D, автобус</option>
             </select>
           </label>
+          <label>Вид поездки <select name="mode" id="booking-mode" data-mode>
+              <option value="single">обычная, до 12 ч</option>
+              <option value="team">без остановок, 2 водителя, до 24 ч</option>
+              <option value="multiday">многодневный рейс с ночным отдыхом, до 14 дней</option>
+            </select></label>
+          <label class="check" id="booking-two-label" hidden><input type="checkbox" id="booking-two"> нужен второй водитель</label>
+        </div>
+        <div class="row">
           <label>С <input name="planned_start" id="booking-start" type="datetime-local" required></label>
           <label>По <input name="planned_end" id="booking-end" type="datetime-local" required></label>
         </div>
         <div class="row">
           <select name="vehicle_id" id="booking-vehicle"><option value="">Машина: назначить позже</option></select>
           <select name="driver_id" id="booking-driver"><option value="">Водитель: назначить позже</option></select>
+          <select name="co_driver_id" id="booking-co-driver" hidden><option value="">Второй водитель: назначить позже</option></select>
           <button type="button" class="secondary" id="booking-suggest">Проверить время</button>
           <button type="submit">Записать заявку</button>
         </div>
@@ -106,6 +115,12 @@
         <div class="row">
           <select name="vehicle_id" id="trip-vehicle" required></select>
           <select name="driver_id" id="trip-driver" required></select>
+          <label>Вид <select name="mode" id="trip-mode" data-mode>
+              <option value="single">обычная, до 12 ч</option>
+              <option value="team">без остановок, 2 водителя, до 24 ч</option>
+              <option value="multiday">многодневный рейс с ночным отдыхом, до 14 дней</option>
+            </select></label>
+          <select name="co_driver_id" id="trip-co-driver" hidden></select>
           <input name="purpose" placeholder="Цель поездки" required>
         </div>
         <div class="row">
@@ -285,6 +300,7 @@
     <label>По <input name="planned_end" id="edit-end" type="datetime-local" required></label>
     <label>Машина <select name="vehicle_id" id="edit-vehicle"></select></label>
     <label>Водитель <select name="driver_id" id="edit-driver"></select></label>
+    <label id="edit-co-label" hidden>Второй водитель <select name="co_driver_id" id="edit-co-driver"></select></label>
     <p class="hint">В списках только свободные на это время. Поменяли время, нажмите «Проверить время».</p>
     <div id="edit-check" class="slot-box" hidden></div>
     <div class="buttons">

@@ -117,3 +117,10 @@ def test_advance_to_order_is_not_downtime():
     planned.blocking = False
     rows = calc.vehicle_report([], [planned], WEEK_START, WEEK_END, NOW)
     assert rows == []
+
+
+def test_co_driver_hours_are_counted():
+    team = trip(local(3, 6), local(4, 4), 900)
+    team.co_driver_id, team.co_driver_name = 2, "driver-2"
+    rows = calc.driver_report([team], WEEK_START, WEEK_END, NOW, MINSK)
+    assert [row["hours_worked"] for row in rows] == [22.0, 22.0]

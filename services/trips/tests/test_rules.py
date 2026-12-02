@@ -252,3 +252,51 @@ def test_no_suggestions_in_the_past():
     same_day, other_days = rules.suggest_slots([bus_situation([])], [driver_situation()],
                                                local(3, 9), local(3, 10), local(3, 12))
     assert all(slot[0] >= local(3, 12) for slot in same_day + other_days)
+
+
+# ---------- Виды поездки: без остановок вдвоём и многодневный рейс ----------
+
+CO = {"id": 2, "full_name": "Петров П. П.", "categories": ["C"], "active": True}
+
+
+def test_long_trip_needs_mode():
+    assert "многодневный" in start(at=local(3, 6), until=local(4, 2))
+    assert "второй водитель" in rules.check_trip_start(situation(), local(3, 6), local(4, 2), "team").lower()
+
+
+def test_team_trip_up_to_24_hours():
+    assert rules.check_trip_start(situation(), local(3, 6), local(4, 4), "team", with_co=True) is None
+    assert "24 часов" in rules.check_trip_start(situation(), local(3, 6), local(4, 8), "team", with_co=True)
+
+
+def test_co_driver_is_checked_like_driver():
+    co = situation(driver=CO)
+    assert rules.check_co_driver(co, DRIVER["id"], local(3, 6), local(4, 4), "team") is None
+    assert "другим человеком" in rules.check_co_driver(situation(), DRIVER["id"], local(3, 6), local(4, 4), "team")
+    busy = situation(driver=CO, driver_busy=[Busy(local(3, 20), local(3, 23), "заявка №9")])
+    assert "Второй водитель" in rules.check_co_driver(busy, DRIVER["id"], local(3, 6), local(4, 4), "team")
+    no_category = situation(driver={**CO, "categories": ["B"]})
+    assert "нет категории C" in rules.check_co_driver(no_category, DRIVER["id"], local(3, 6), local(4, 4), "team")
+
+
+def test_multiday_trip_with_one_driver():
+    assert rules.check_trip_start(situation(), local(2, 8), local(5, 18), "multiday") is None
+    assert "14 дней" in rules.check_trip_start(situation(), local(2, 8), local(20, 18), "multiday")
+
+
+def test_rest_required_before_and_after_multiday_trip():
+    worked = situation(driver_work=[(local(2, 0), local(2, 7))])
+    assert "отдых" in rules.check_trip_start(worked, local(2, 8), local(5, 18), "multiday")
+    after = situation(driver_work=[rules.work_item(local(2, 8), local(5, 18), "multiday")])
+    assert "отдых" in start(after, at=local(5, 20), until=local(5, 23))
+    assert start(after, at=local(6, 6), until=local(6, 9)) is None  # отдохнул 12 часов
+
+
+def test_suggestions_for_two_drivers():
+    bus = [bus_situation([])]
+    one = [driver_situation()]
+    assert rules.find_pair(bus, one, local(20, 6), local(21, 4), "team") is None
+    assert "только один водитель" in rules.explain_busy(bus, one, "D", local(20, 6), local(21, 4), "team")
+    two = [driver_situation(), situation(driver={**CO, "categories": ["D"]})]
+    vehicle, driver, co = rules.find_pair(bus, two, local(20, 6), local(21, 4), "team")
+    assert driver.driver["id"] != co.driver["id"]

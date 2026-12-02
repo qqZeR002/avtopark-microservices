@@ -396,6 +396,37 @@ def main():
     status, data = call("dispatcher", "GET", "trips/bookings?status=completed")
     check("ФТ-17", "после возвращения заявка выполнена", any(b["id"] == soon["id"] for b in data))
 
+    print("\nДолгие поездки: без остановок вдвоём и многодневный рейс")
+    far = (later + timedelta(days=4)).replace(hour=6)
+    coach = add_vehicle(40, "Neoplan Tourliner", "D")
+    gromov = add_driver(9, "Громов Г. Г.", ["D"])
+    belov = add_driver(10, "Белов Б. Б.", ["D"])
+
+    def long_booking(start, end, mode, driver, co=None):
+        return call("dispatcher", "POST", "trips/bookings", {
+            "client_name": "Турфирма Восток", "client_phone": "+375 29 555-44-33", "purpose": "Тур Минск - Варшава",
+            "category": "D", "planned_start": local(start), "planned_end": local(end), "mode": mode,
+            "vehicle_id": coach["id"], "driver_id": driver["id"], "co_driver_id": co and co["id"]})
+
+    refused("БП-17", "поездка на 20 часов с одним водителем не проходит, система подсказывает вид поездки",
+            long_booking(far, far + timedelta(hours=20), "single", gromov), text="без остановок")
+    refused("БП-17", "без остановок без второго водителя нельзя",
+            long_booking(far, far + timedelta(hours=20), "team", gromov), text="второй водитель")
+    status, team = long_booking(far, far + timedelta(hours=20), "team", gromov, belov)
+    check("БП-17", "20 часов без остановок с двумя водителями - можно", status == 201,
+          f"{status}: {team.get('detail', '')}" if status != 201 else f"заявка №{team['id']}, {team['driver_name']} и {team['co_driver_name']}")
+    status, multi = long_booking(far + timedelta(days=2), far + timedelta(days=5, hours=12), "multiday", gromov)
+    check("БП-17", "многодневный рейс на 3.5 дня с одним водителем и ночным отдыхом - можно", status == 201,
+          f"{status}: {multi.get('detail', '')}" if status != 201 else f"заявка №{multi['id']}")
+    refused("БП-11", "сразу после рейса вдвоём тот же водитель без отдыха 11 ч не уедет",
+            long_booking(far + timedelta(hours=21), far + timedelta(hours=24), "single", belov), text="отдых")
+    status, slot = call("dispatcher", "GET", "trips/check-slot?" + urllib.parse.urlencode({
+        "start": local(far), "end": local(far + timedelta(hours=20)), "category": "D", "mode": "team"}))
+    check("ФТ-19", "проверка времени подбирает машину и двух свободных водителей",
+          status == 200 and slot["fits"] and slot["pair"]["co_driver"] is not None,
+          str(slot.get("reason") or "") if not slot.get("fits") else
+          f"{slot['pair']['driver']['full_name']} и {slot['pair']['co_driver']['full_name']}")
+
     print("\nЖурнал")
     def journal_ready():
         entries = call("mechanic", "GET", f"reports/journal?booking_id={soon['id']}")[1]

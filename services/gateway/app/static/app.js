@@ -216,9 +216,11 @@ async function loadBookings() {
       actions += `<button class="small secondary" data-booking-cancel="${booking.id}">Отменить</button>`;
     }
     actions += `<button class="small secondary" data-booking-journal="${booking.id}">История</button>`;
-    const crew = booking.vehicle_plate
-      ? `${escapeHtml(booking.vehicle_plate)}<div class="sub">${escapeHtml(booking.driver_name)}</div>`
-      : `<span class="sub">нужна категория ${booking.category}</span>`;
+    const mode = MODE_NAMES[booking.mode] ? `<div class="sub">${MODE_NAMES[booking.mode]}</div>` : "";
+    const crew = (booking.vehicle_plate
+      ? `${escapeHtml(booking.vehicle_plate)}<div class="sub">${escapeHtml(booking.driver_name)}` +
+        (booking.co_driver_name ? `, ${escapeHtml(booking.co_driver_name)}` : "") + "</div>"
+      : `<span class="sub">нужна категория ${booking.category}</span>`) + mode;
     const extra = booking.status === "cancelled" ? `<div class="sub">Причина: ${escapeHtml(booking.cancel_reason)}</div>`
       : booking.trip_id ? `<div class="sub">поездка №${booking.trip_id}</div>` : "";
     return `<tr><td>${booking.id}</td>
@@ -232,14 +234,26 @@ async function loadBookings() {
 }
 
 // Списки свободных машин и водителей на время [start, end) для категории
-async function suggest(start, end, category, vehicleSelect, driverSelect, excludeBooking, current = {}) {
+// Вид поездки и нужен ли второй водитель (для заявки и срочной поездки)
+const MODE_NAMES = { single: "", team: "без остановок, 2 водителя", multiday: "многодневный рейс" };
+
+function twoDrivers(mode, checkbox) {
+  return mode === "team" || (mode === "multiday" && $(checkbox).checked);
+}
+
+async function suggest(start, end, category, vehicleSelect, driverSelect, excludeBooking, current = {},
+                       coSelect = null, mode = "single", two = false) {
   if (!start || !end) {
     showMessage("Сначала укажите время начала и окончания");
     return;
   }
   const free = await api("GET", "trips/availability" + queryString({
-    start, end, category, exclude_booking: excludeBooking,
+    start, end, category, exclude_booking: excludeBooking, mode, two_drivers: two ? "true" : "",
   }));
+  if (coSelect) {
+    fillSelect(coSelect, free.drivers, driverLabel, `Второй водитель: ${free.drivers.length > 1 ? "назначить позже" : "свободных нет"}`, false);
+    if (current.co_driver_id && free.drivers.some((d) => d.id === current.co_driver_id)) $(coSelect).value = current.co_driver_id;
+  }
   fillSelect(vehicleSelect, free.vehicles,
     (vehicle) => vehicleLabel(vehicle) + (vehicle.warnings.length ? " (сейчас не допущена!)" : ""),
     `Машина: ${free.vehicles.length ? "назначить позже" : "свободных нет"}`, false);
@@ -253,19 +267,22 @@ async function suggest(start, end, category, vehicleSelect, driverSelect, exclud
 async function checkSlot(target) {
   const start = $(target.start).value, end = $(target.end).value;
   if (!start || !end) return showMessage("Сначала укажите время начала и окончания");
+  const mode = target.mode(), two = target.two();
   const result = await api("GET", "trips/check-slot" + queryString({
-    start, end, category: target.category(), exclude_booking: target.exclude,
+    start, end, category: target.category(), exclude_booking: target.exclude, mode, two_drivers: two ? "true" : "",
   }));
   const box = $(target.box);
   box.hidden = false;
-  const slotText = (slot) => `${formatTime(slot.start)}-${slot.end.slice(11, 16)} · ${escapeHtml(slot.vehicle.plate)}, ${escapeHtml(slot.driver.full_name)}`;
+  const crewText = (slot) => escapeHtml(slot.driver.full_name) + (slot.co_driver ? ` и ${escapeHtml(slot.co_driver.full_name)}` : "");
+  const slotText = (slot) => `${formatTime(slot.start)}-${formatTime(slot.end)} · ${escapeHtml(slot.vehicle.plate)}, ${crewText(slot)}`;
   const slotButton = (slot) => `<button type="button" class="small secondary" data-slot='${escapeHtml(JSON.stringify(slot))}'>${slotText(slot)}</button>`;
   if (result.fits) {
     box.className = "slot-box ok";
-    box.innerHTML = `<b>Можно.</b> Свободны, например: ${escapeHtml(result.pair.vehicle.plate)} (${escapeHtml(result.pair.vehicle.model)}), водитель ${escapeHtml(result.pair.driver.full_name)}.`;
+    box.innerHTML = `<b>Можно.</b> Свободны, например: ${escapeHtml(result.pair.vehicle.plate)} (${escapeHtml(result.pair.vehicle.model)}), ${two ? "водители" : "водитель"} ${crewText(result.pair)}.`;
     await suggest(start, end, target.category(), target.vehicle, target.driver, target.exclude, {
       vehicle_id: target.keep?.vehicle_id ?? result.pair.vehicle.id, driver_id: target.keep?.driver_id ?? result.pair.driver.id,
-    });
+      co_driver_id: target.keep?.co_driver_id ?? result.pair.co_driver?.id,
+    }, two ? target.co : null, mode, two);
   } else {
     box.className = "slot-box bad";
     let html = `<b>Не получится:</b> ${escapeHtml(result.reason)}.`;
@@ -284,8 +301,19 @@ async function checkSlot(target) {
 
 const bookingTarget = {
   start: "booking-start", end: "booking-end", vehicle: "booking-vehicle", driver: "booking-driver",
-  box: "booking-check", category: () => $("booking-category").value,
+  co: "booking-co-driver", box: "booking-check", category: () => $("booking-category").value,
+  mode: () => $("booking-mode").value, two: () => twoDrivers($("booking-mode").value, "booking-two"),
 };
+
+// Показываем второго водителя только там, где он нужен или возможен
+function updateModeFields() {
+  const mode = $("booking-mode").value;
+  $("booking-two-label").hidden = mode !== "multiday";
+  $("booking-co-driver").hidden = !twoDrivers(mode, "booking-two");
+  $("booking-check").hidden = true;
+}
+$("booking-mode").addEventListener("change", updateModeFields);
+$("booking-two").addEventListener("change", updateModeFields);
 
 $("booking-suggest").addEventListener("click", async () => {
   try {
@@ -311,11 +339,13 @@ $("booking-form").addEventListener("submit", async (event) => {
       category: form.get("category"),
       planned_start: form.get("planned_start"),
       planned_end: form.get("planned_end"),
+      mode: form.get("mode"),
       vehicle_id: form.get("vehicle_id") ? Number(form.get("vehicle_id")) : null,
       driver_id: form.get("driver_id") ? Number(form.get("driver_id")) : null,
+      co_driver_id: bookingTarget.two() && form.get("co_driver_id") ? Number(form.get("co_driver_id")) : null,
     });
     event.target.reset();
-    $("booking-check").hidden = true;
+    updateModeFields();
     showMessage(`Заявка №${booking.id} записана` + (booking.vehicle_plate ? `, назначена ${booking.vehicle_plate}` : ""), true);
     await loadBookings();
   } catch (error) {
@@ -333,6 +363,7 @@ async function openBookingDialog(booking) {
   $("edit-start").value = toInput(booking.planned_start);
   $("edit-end").value = toInput(booking.planned_end);
   $("edit-unassign").hidden = booking.status !== "assigned";
+  $("edit-co-label").hidden = !(booking.mode === "team" || booking.co_driver_id);
   $("booking-dialog").showModal();
   await refreshDialogLists();
 }
@@ -341,6 +372,8 @@ async function refreshDialogLists() {
   try {
     await checkSlot({
       start: "edit-start", end: "edit-end", vehicle: "edit-vehicle", driver: "edit-driver", box: "edit-check",
+      co: "edit-co-driver", mode: () => editedBooking.mode,
+      two: () => editedBooking.mode === "team" || Boolean(editedBooking.co_driver_id),
       category: () => editedBooking.category, exclude: editedBooking.id,
       keep: editedBooking.vehicle_id ? editedBooking : null,
     });
@@ -355,6 +388,7 @@ $("booking-edit-form").addEventListener("submit", async (event) => {
   const vehicleId = $("edit-vehicle").value, driverId = $("edit-driver").value;
   const body = { planned_start: $("edit-start").value, planned_end: $("edit-end").value };
   if (vehicleId && driverId) Object.assign(body, { vehicle_id: Number(vehicleId), driver_id: Number(driverId) });
+  if (!$("edit-co-label").hidden && $("edit-co-driver").value) body.co_driver_id = Number($("edit-co-driver").value);
   else if (vehicleId || driverId) return showMessage("Выберите и машину, и водителя (или ни того, ни другого)");
   try {
     await api("PATCH", `trips/bookings/${editedBooking.id}`, body);
@@ -538,6 +572,7 @@ async function loadTrips() {
   ]);
   fillSelect("trip-vehicle", vehicles.filter((v) => v.active), vehicleLabel, "Машина…");
   fillSelect("trip-driver", drivers.filter((d) => d.active), driverLabel, "Водитель…");
+  fillSelect("trip-co-driver", drivers.filter((d) => d.active), driverLabel, "Второй водитель…");
   // В фильтрах нужны и списанные машины, и уволенные водители: их поездки тоже есть в истории
   fillSelect("trip-filter-vehicle", vehicles, (vehicle) => vehicle.plate);
   fillSelect("trip-filter-driver", drivers, (driver) => driver.full_name);
@@ -551,7 +586,7 @@ async function loadTrips() {
     const action = (active && isDispatcher ? `<button class="small" data-finish="${trip.id}">Принять машину</button>` : "") +
       `<button class="small secondary" data-waybill="${trip.id}">Путевой лист</button>`;
     const booking = trip.booking_id ? `<div class="sub">заявка №${trip.booking_id}</div>` : "";
-    return `<tr><td>${trip.id}</td><td>${escapeHtml(trip.vehicle_plate)}</td><td>${escapeHtml(trip.driver_name)}</td>
+    return `<tr><td>${trip.id}</td><td>${escapeHtml(trip.vehicle_plate)}</td><td>${escapeHtml(trip.driver_name)}${trip.co_driver_name ? `<div class="sub">и ${escapeHtml(trip.co_driver_name)}</div>` : ""}${MODE_NAMES[trip.mode] ? `<div class="sub">${MODE_NAMES[trip.mode]}</div>` : ""}</td>
             <td>${escapeHtml(trip.purpose)}${booking}</td><td>${formatTime(trip.started_at)}</td>
             <td><div class="sub">план ${formatTime(trip.planned_end)}</div>${returned}${late}</td>
             <td>${trip.distance_km ?? "-"}</td><td>${remarks}</td>
@@ -570,15 +605,24 @@ $("trip-form").addEventListener("submit", async (event) => {
       purpose: form.get("purpose"),
       at: timeOrNull(form.get("at")),
       planned_end: form.get("planned_end"),
+      mode: form.get("mode"),
+      co_driver_id: form.get("mode") !== "single" && form.get("co_driver_id") ? Number(form.get("co_driver_id")) : null,
       medic: form.get("medic"),
       inspector: form.get("inspector"),
     });
     event.target.reset();
+    $("trip-co-driver").hidden = true;
     showMessage("Машина выпущена в поездку", true);
     await loadTrips();
   } catch (error) {
     showMessage(error.message);
   }
+});
+
+// Второй водитель в срочной поездке: обязателен без остановок, по желанию в многодневном рейсе
+$("trip-mode").addEventListener("change", () => {
+  $("trip-co-driver").hidden = $("trip-mode").value === "single";
+  $("trip-co-driver").required = $("trip-mode").value === "team";
 });
 
 // Приём машины: пробег, время и замечания водителя
@@ -637,6 +681,8 @@ document.addEventListener("click", (event) => {
     <table>
       ${row("Машина", trip.vehicle_plate)}
       ${row("Водитель", trip.driver_name)}
+      ${trip.co_driver_name ? row("Второй водитель", trip.co_driver_name) : ""}
+      ${row("Вид поездки", MODE_NAMES[trip.mode] || "обычная")}
       ${row("Задание", trip.purpose)}
       ${row("Выезд", formatTime(trip.started_at))}
       ${row("Плановое возвращение", formatTime(trip.planned_end))}

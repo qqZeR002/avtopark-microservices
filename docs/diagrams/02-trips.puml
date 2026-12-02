@@ -10,7 +10,8 @@ actor "Клиент" as Client
 actor "Сервис\nобслуживания" as Maint <<система>>
 
 rectangle "Сервис поездок" {
-  usecase "Записать заявку:\nклиент, время, категория" as Book
+  usecase "Записать заявку:\nклиент, время, категория,\nвид поездки" as Book
+  usecase "Назначить второго водителя\nдля долгой поездки (БП-17)" as CoDriver
   usecase "Подобрать свободные\nмашины и водителей" as Suggest
   usecase "Проверить время: получится ли;\nесли нет, предложить другое\nвремя или день (ФТ-19)" as CheckSlot
   usecase "Назначить машину\nи водителя" as Assign
@@ -39,6 +40,7 @@ Disp --> StartUrgent
 Disp --> Finish
 
 Assign ..> Suggest : <<include>>
+CoDriver ..> Assign : <<extend>>
 Book ..> CheckSlot : <<include>>
 Assign ..> CheckBusy : <<include>>
 Move ..> CheckBusy : <<include>>
