@@ -325,3 +325,77 @@ def check_booking_start(booking, moment: datetime) -> str | None:
     if moment >= booking.planned_end:
         return "Время заявки уже прошло - перенесите её на другое время или отмените"
     return None
+
+
+# ---------- Подбор времени для заявки ----------
+
+SLOT_STEP = timedelta(minutes=30)
+SAME_DAY_SHIFT = timedelta(hours=12)
+SEARCH_DAYS = 14
+
+
+def vehicle_free(vs: Situation, start: datetime, end: datetime) -> bool:
+    return first_overlap(vs.vehicle_busy, start, end) is None
+
+
+def driver_free(ds: Situation, start: datetime, end: datetime) -> bool:
+    return (first_overlap(ds.driver_busy, start, end) is None
+            and not check_driving_hours(ds, start, end)
+            and not license_problem(ds.driver, end))
+
+
+def find_pair(vehicles: list[Situation], drivers: list[Situation], start: datetime, end: datetime):
+    """Первая свободная пара машина + водитель на [start, end) или None.
+    vehicles и drivers уже отобраны по категории и собраны заранее."""
+    vehicle = next((v for v in vehicles if vehicle_free(v, start, end)), None)
+    driver = next((d for d in drivers if driver_free(d, start, end)), None)
+    return (vehicle, driver) if vehicle and driver else None
+
+
+def explain_busy(vehicles: list[Situation], drivers: list[Situation], category: str,
+                 start: datetime, end: datetime) -> str:
+    if not vehicles:
+        return f"В парке нет подходящих машин категории {category}"
+    if not drivers:
+        return f"Нет подходящих водителей с категорией {category}"
+    if not any(vehicle_free(v, start, end) for v in vehicles):
+        return f"Все подходящие машины категории {category} ({len(vehicles)}) в это время заняты"
+    return (f"Все подходящие водители с категорией {category} ({len(drivers)}) в это время заняты, "
+            "им нужен отдых или у них истекают права")
+
+
+def candidate_starts(start: datetime, now: datetime) -> tuple[list[datetime], list[datetime]]:
+    """Другое время в тот же день (ближайшее сначала) и то же время в другие дни."""
+    day = to_local(start).date()
+    same_day = []
+    steps = int(SAME_DAY_SHIFT / SLOT_STEP)
+    for k in range(1, steps + 1):
+        for sign in (1, -1):
+            moment = start + sign * k * SLOT_STEP
+            if to_local(moment).date() == day and moment >= now:
+                same_day.append(moment)
+    other_days = []
+    for k in range(1, SEARCH_DAYS + 1):
+        for sign in (1, -1):
+            moment = start + sign * timedelta(days=k)
+            if moment >= now:
+                other_days.append(moment)
+    return same_day, other_days
+
+
+def suggest_slots(vehicles: list[Situation], drivers: list[Situation], start: datetime, end: datetime,
+                  now: datetime, limit: int = 3) -> tuple[list, list]:
+    duration = end - start
+    same_day, other_days = candidate_starts(start, now)
+    found = ([], [])
+    for result, candidates in zip(found, (same_day, other_days)):
+        for moment in candidates:
+            # варианты не должны перекрываться: 15:00, 15:30 и 16:00 почти одно и то же
+            if any(abs(moment - other[0]) < duration for other in result):
+                continue
+            pair = find_pair(vehicles, drivers, moment, moment + duration)
+            if pair:
+                result.append((moment, moment + duration, *pair))
+                if len(result) == limit:
+                    break
+    return found

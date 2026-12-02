@@ -21,7 +21,7 @@ from .models import Block, Booking, OutboxEvent, Retired, Trip, VehicleState
 from .rules import Busy, Situation
 from .schemas import (BookingCancel, BookingCreate, BookingOut, BookingStart, BookingUpdate,
                       TripFinish, TripOut, TripStart)
-from .timeutil import format_local, now_utc, to_utc
+from .timeutil import format_local, now_utc, to_local, to_utc
 
 logging.basicConfig(level=logging.INFO)
 
@@ -687,6 +687,23 @@ def start_booking(booking_id: int, body: BookingStart, x_user: str = Header(defa
     return trip_out(trip)
 
 
+def category_situations(db: Session, category: str, now: datetime, around: datetime,
+                        exclude_booking: int | None = None, vehicle_id: int | None = None,
+                        driver_id: int | None = None) -> tuple[list[Situation], list[Situation]]:
+    """Занятость всех подходящих машин и водителей категории, собранная один раз."""
+    nobody = {"id": 0, "full_name": "-", "active": True, "categories": [category]}
+    any_car = {"id": 0, "plate": "-", "active": True, "category": category}
+    vehicles = [build_situation(db, v, nobody, now, exclude_booking, trips_are_busy=True, around=around)
+                for v in fleet_client.list_vehicles()
+                if v["active"] and v["category"] == category and not db.get(Retired, ("vehicle", v["id"]))
+                and (vehicle_id is None or v["id"] == vehicle_id)]
+    drivers = [build_situation(db, any_car, d, now, exclude_booking, trips_are_busy=True, around=around)
+               for d in fleet_client.list_drivers()
+               if d["active"] and category in d["categories"] and not db.get(Retired, ("driver", d["id"]))
+               and (driver_id is None or d["id"] == driver_id)]
+    return vehicles, drivers
+
+
 @app.get("/availability")
 def availability(start: datetime, end: datetime, category: str,
                  exclude_booking: int | None = None, db: Session = Depends(get_db)):
@@ -695,25 +712,46 @@ def availability(start: datetime, end: datetime, category: str,
     problem = rules.check_interval(start, end, "заявки")
     if problem:
         raise HTTPException(400, problem)
+    vehicles, drivers = category_situations(db, category.upper(), now, start, exclude_booking)
+    return {
+        "vehicles": [{**v.vehicle, "warnings": rules.technical_problems(v, max(start, now))}
+                     for v in vehicles if rules.vehicle_free(v, start, end)],
+        "drivers": [d.driver for d in drivers if rules.driver_free(d, start, end)],
+    }
+
+
+def slot_out(start: datetime, end: datetime, vehicle: Situation, driver: Situation) -> dict:
+    return {
+        "start": to_local(start).isoformat(timespec="minutes"),
+        "end": to_local(end).isoformat(timespec="minutes"),
+        "vehicle": {"id": vehicle.vehicle["id"], "plate": vehicle.vehicle["plate"], "model": vehicle.vehicle["model"]},
+        "driver": {"id": driver.driver["id"], "full_name": driver.driver["full_name"]},
+    }
+
+
+@app.get("/check-slot")
+def check_slot(start: datetime, end: datetime, category: str, vehicle_id: int | None = None,
+               driver_id: int | None = None, exclude_booking: int | None = None,
+               db: Session = Depends(get_db)):
+    """ФТ-19: получится ли перевозка на это время. Если нет - почему и какое время
+    или какой день подойдут (с той же длительностью)."""
+    start, end, now = to_utc(start), to_utc(end), now_utc()
     category = category.upper()
-    nobody = {"id": 0, "full_name": "-", "active": True, "categories": [category]}
-    any_car = {"id": 0, "plate": "-", "active": True, "category": category}
-
-    free_vehicles = []
-    for vehicle in fleet_client.list_vehicles():
-        if not vehicle["active"] or vehicle["category"] != category or db.get(Retired, ("vehicle", vehicle["id"])):
-            continue
-        s = build_situation(db, vehicle, nobody, now, exclude_booking, trips_are_busy=True, around=start)
-        clash = rules.first_overlap(s.vehicle_busy, start, end)
-        if clash is None:
-            free_vehicles.append({**vehicle, "warnings": rules.technical_problems(s, max(start, now))})
-
-    free_drivers = []
-    for driver in fleet_client.list_drivers():
-        if not driver["active"] or category not in driver["categories"] or db.get(Retired, ("driver", driver["id"])):
-            continue
-        s = build_situation(db, any_car, driver, now, exclude_booking, trips_are_busy=True, around=start)
-        if (rules.first_overlap(s.driver_busy, start, end) is None and not rules.check_driving_hours(s, start, end)
-                and not rules.license_problem(driver, end)):
-            free_drivers.append(driver)
-    return {"vehicles": free_vehicles, "drivers": free_drivers}
+    problem = rules.check_interval(start, end, "заявки")
+    if problem:
+        return {"fits": False, "reason": problem, "pair": None, "same_day": [], "other_days": []}
+    vehicles, drivers = category_situations(db, category, now, start, exclude_booking, vehicle_id, driver_id)
+    past = start < now - rules.BOOKING_PAST_TOLERANCE
+    pair = None if past else rules.find_pair(vehicles, drivers, start, end)
+    reason = None
+    if past:
+        reason = f"Это время уже прошло ({format_local(start)})"
+    elif not pair:
+        reason = rules.explain_busy(vehicles, drivers, category, start, end)
+    same_day, other_days = ([], []) if pair else rules.suggest_slots(vehicles, drivers, start, end, now)
+    return {
+        "fits": bool(pair), "reason": reason,
+        "pair": slot_out(start, end, *pair) if pair else None,
+        "same_day": [slot_out(*slot) for slot in same_day],
+        "other_days": [slot_out(*slot) for slot in other_days],
+    }

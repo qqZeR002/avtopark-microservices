@@ -249,15 +249,53 @@ async function suggest(start, end, category, vehicleSelect, driverSelect, exclud
   if (current.driver_id && free.drivers.some((d) => d.id === current.driver_id)) $(driverSelect).value = current.driver_id;
 }
 
+// "Получится ли перевозка на это время?" Если нет - почему и какое время подойдёт
+async function checkSlot(target) {
+  const start = $(target.start).value, end = $(target.end).value;
+  if (!start || !end) return showMessage("Сначала укажите время начала и окончания");
+  const result = await api("GET", "trips/check-slot" + queryString({
+    start, end, category: target.category(), exclude_booking: target.exclude,
+  }));
+  const box = $(target.box);
+  box.hidden = false;
+  const slotText = (slot) => `${formatTime(slot.start)}-${slot.end.slice(11, 16)} · ${escapeHtml(slot.vehicle.plate)}, ${escapeHtml(slot.driver.full_name)}`;
+  const slotButton = (slot) => `<button type="button" class="small secondary" data-slot='${escapeHtml(JSON.stringify(slot))}'>${slotText(slot)}</button>`;
+  if (result.fits) {
+    box.className = "slot-box ok";
+    box.innerHTML = `<b>Можно.</b> Свободны, например: ${escapeHtml(result.pair.vehicle.plate)} (${escapeHtml(result.pair.vehicle.model)}), водитель ${escapeHtml(result.pair.driver.full_name)}.`;
+    await suggest(start, end, target.category(), target.vehicle, target.driver, target.exclude, {
+      vehicle_id: target.keep?.vehicle_id ?? result.pair.vehicle.id, driver_id: target.keep?.driver_id ?? result.pair.driver.id,
+    });
+  } else {
+    box.className = "slot-box bad";
+    let html = `<b>Не получится:</b> ${escapeHtml(result.reason)}.`;
+    if (result.same_day.length) html += `<div>В этот же день можно: ${result.same_day.map(slotButton).join(" ")}</div>`;
+    if (result.other_days.length) html += `<div>В это же время в другие дни: ${result.other_days.map(slotButton).join(" ")}</div>`;
+    if (!result.same_day.length && !result.other_days.length) html += "<div>Свободного времени в ближайшие 2 недели не найдено.</div>";
+    box.innerHTML = html;
+  }
+  box.querySelectorAll("[data-slot]").forEach((button) => button.addEventListener("click", async () => {
+    const slot = JSON.parse(button.dataset.slot);
+    $(target.start).value = slot.start.slice(0, 16);
+    $(target.end).value = slot.end.slice(0, 16);
+    await checkSlot(target);
+  }));
+}
+
+const bookingTarget = {
+  start: "booking-start", end: "booking-end", vehicle: "booking-vehicle", driver: "booking-driver",
+  box: "booking-check", category: () => $("booking-category").value,
+};
+
 $("booking-suggest").addEventListener("click", async () => {
   try {
-    await suggest($("booking-start").value, $("booking-end").value, $("booking-category").value,
-      "booking-vehicle", "booking-driver");
+    await checkSlot(bookingTarget);
   } catch (error) {
     showMessage(error.message);
   }
 });
 $("booking-category").addEventListener("change", () => {
+  $("booking-check").hidden = true;
   fillSelect("booking-vehicle", [], vehicleLabel, "Машина: назначить позже");
   fillSelect("booking-driver", [], driverLabel, "Водитель: назначить позже");
 });
@@ -277,10 +315,13 @@ $("booking-form").addEventListener("submit", async (event) => {
       driver_id: form.get("driver_id") ? Number(form.get("driver_id")) : null,
     });
     event.target.reset();
+    $("booking-check").hidden = true;
     showMessage(`Заявка №${booking.id} записана` + (booking.vehicle_plate ? `, назначена ${booking.vehicle_plate}` : ""), true);
     await loadBookings();
   } catch (error) {
     showMessage(error.message);
+    // не получилось назначить - сразу показываем, какое время подойдёт
+    checkSlot(bookingTarget).catch(() => {});
   }
 });
 
@@ -298,8 +339,11 @@ async function openBookingDialog(booking) {
 
 async function refreshDialogLists() {
   try {
-    await suggest($("edit-start").value, $("edit-end").value, editedBooking.category,
-      "edit-vehicle", "edit-driver", editedBooking.id, editedBooking);
+    await checkSlot({
+      start: "edit-start", end: "edit-end", vehicle: "edit-vehicle", driver: "edit-driver", box: "edit-check",
+      category: () => editedBooking.category, exclude: editedBooking.id,
+      keep: editedBooking.vehicle_id ? editedBooking : null,
+    });
   } catch (error) {
     showMessage(error.message);
   }

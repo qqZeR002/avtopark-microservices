@@ -72,9 +72,10 @@
         <div class="row">
           <select name="vehicle_id" id="booking-vehicle"><option value="">Машина: назначить позже</option></select>
           <select name="driver_id" id="booking-driver"><option value="">Водитель: назначить позже</option></select>
-          <button type="button" class="secondary" id="booking-suggest">Показать свободных на это время</button>
+          <button type="button" class="secondary" id="booking-suggest">Проверить время</button>
           <button type="submit">Записать заявку</button>
         </div>
+        <div id="booking-check" class="slot-box" hidden></div>
         <p class="hint">Система не даст назначить машину или водителя, которые в это время уже заняты.</p>
       </form>
       <div class="row">
@@ -284,9 +285,10 @@
     <label>По <input name="planned_end" id="edit-end" type="datetime-local" required></label>
     <label>Машина <select name="vehicle_id" id="edit-vehicle"></select></label>
     <label>Водитель <select name="driver_id" id="edit-driver"></select></label>
-    <p class="hint">В списках только свободные на это время. Поменяли время, нажмите «Обновить списки».</p>
+    <p class="hint">В списках только свободные на это время. Поменяли время, нажмите «Проверить время».</p>
+    <div id="edit-check" class="slot-box" hidden></div>
     <div class="buttons">
-      <button type="button" class="secondary" id="edit-suggest">Обновить списки</button>
+      <button type="button" class="secondary" id="edit-suggest">Проверить время</button>
       <button type="button" class="secondary" id="edit-unassign">Снять назначение</button>
       <button type="button" class="secondary" data-close>Закрыть</button>
       <button type="submit" value="save">Сохранить</button>
