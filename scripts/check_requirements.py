@@ -349,6 +349,15 @@ def main():
             book(later + timedelta(hours=2), later + timedelta(hours=5), bus2, orlov), text="занят")
     status, back_to_back = book(later + timedelta(hours=3), later + timedelta(hours=5), bus, orlov, "ИП Сидоренко")
     check("КП-16", "встык после первой заявки - можно", status == 201, f"{status}: {back_to_back.get('detail', '')}")
+    status, slot = call("dispatcher", "GET", "trips/check-slot?" + urllib.parse.urlencode({
+        "start": local(later + timedelta(hours=1)), "end": local(later + timedelta(hours=3)), "category": "D",
+        "vehicle_id": bus["id"], "driver_id": orlov["id"]}))
+    busy_from, busy_to = later, later + timedelta(hours=5)
+    outside = all(datetime.fromisoformat(x["end"]) <= busy_from or datetime.fromisoformat(x["start"]) >= busy_to
+                  for x in slot.get("same_day", []) + slot.get("other_days", []))
+    check("ФТ-19", "проверка времени: автобус занят, система объясняет и предлагает другое время и дни",
+          status == 200 and not slot["fits"] and slot["same_day"] and slot["other_days"] and outside,
+          f"{slot.get('reason')}; варианты: {[x['start'][5:16] for x in slot.get('same_day', [])]}")
     status, free = call("dispatcher", "GET", "trips/availability?" + urllib.parse.urlencode(
         {"start": local(later + timedelta(hours=1)), "end": local(later + timedelta(hours=2)), "category": "D"}))
     free_ids = [v["id"] for v in free.get("vehicles", [])]

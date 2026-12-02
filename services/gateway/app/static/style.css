@@ -97,3 +97,9 @@ dialog h3 { margin: 0 0 14px; }
 dialog label { display: block; margin-bottom: 12px; color: var(--muted); font-size: 13px; }
 dialog label input, dialog label select { display: block; width: 100%; margin-top: 4px; }
 dialog .buttons { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
+
+/* Проверка времени заявки */
+.slot-box { margin-top: 10px; padding: 10px 12px; border-radius: 8px; font-size: 14px; }
+.slot-box.ok { background: #e3f5ea; color: var(--ok); }
+.slot-box.bad { background: #fde8e6; color: var(--bad); }
+.slot-box div { margin-top: 8px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; color: var(--text); }

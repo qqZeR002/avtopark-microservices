@@ -12,6 +12,7 @@ actor "Сервис\nобслуживания" as Maint <<система>>
 rectangle "Сервис поездок" {
   usecase "Записать заявку:\nклиент, время, категория" as Book
   usecase "Подобрать свободные\nмашины и водителей" as Suggest
+  usecase "Проверить время: получится ли;\nесли нет, предложить другое\nвремя или день (ФТ-19)" as CheckSlot
   usecase "Назначить машину\nи водителя" as Assign
   usecase "Перенести заявку" as Move
   usecase "Отменить заявку\nс причиной" as Cancel
@@ -38,6 +39,7 @@ Disp --> StartUrgent
 Disp --> Finish
 
 Assign ..> Suggest : <<include>>
+Book ..> CheckSlot : <<include>>
 Assign ..> CheckBusy : <<include>>
 Move ..> CheckBusy : <<include>>
 StartBooking ..> CheckRules : <<include>>

@@ -214,3 +214,41 @@ def test_busiest_window_finds_night_shift():
     hours, _ = rules.busiest_day([(local(4, 20), local(5, 2)), (local(5, 6), local(5, 10))],
                                  local(5, 6), local(5, 10))
     assert hours == 10.0
+
+
+# ---------- Подбор времени ----------
+
+def bus_situation(busy):
+    return situation(vehicle={**VEHICLE, "category": "D"}, vehicle_busy=busy)
+
+
+def driver_situation(busy=(), work=()):
+    return situation(driver={**DRIVER, "categories": ["D"]}, driver_busy=list(busy), driver_work=list(work))
+
+
+def test_free_slot_is_found():
+    pair = rules.find_pair([bus_situation([])], [driver_situation()], local(20, 12), local(20, 15))
+    assert pair is not None
+
+
+def test_busy_slot_suggests_same_day_and_other_days():
+    evening = Busy(local(20, 11), local(20, 15), "заявка №1 (ООО Вектор)")
+    vehicles, drivers = [bus_situation([evening])], [driver_situation()]
+    assert rules.find_pair(vehicles, drivers, local(20, 12), local(20, 15)) is None
+    assert "машины категории D" in rules.explain_busy(vehicles, drivers, "D", local(20, 12), local(20, 15))
+    same_day, other_days = rules.suggest_slots(vehicles, drivers, local(20, 12), local(20, 15), local(10, 9))
+    assert same_day[0][0] == local(20, 15)   # ближайшее: сразу после занятого отрезка
+    assert local(20, 8) in [slot[0] for slot in same_day]  # или с утра, до него
+    assert other_days[0][0] == local(21, 12)  # то же время на следующий день
+
+
+def test_suggestions_respect_driver_rest():
+    day_work = Busy(local(20, 6), local(20, 14), "заявка №2")
+    drivers = [driver_situation([day_work], [(local(20, 6), local(20, 14))])]
+    assert "водители" in rules.explain_busy([bus_situation([])], drivers, "D", local(20, 20), local(20, 23))
+
+
+def test_no_suggestions_in_the_past():
+    same_day, other_days = rules.suggest_slots([bus_situation([])], [driver_situation()],
+                                               local(3, 9), local(3, 10), local(3, 12))
+    assert all(slot[0] >= local(3, 12) for slot in same_day + other_days)
