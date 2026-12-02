@@ -126,16 +126,21 @@ def driver_report(trips, period_start: datetime, period_end: datetime, now: date
         hours = overlap_hours(trip.started_at, end, period_start, period_end)
         if hours == 0 and not finished_in(trip, period_start, period_end):
             continue
-        row = rows.setdefault(trip.driver_id, {
-            "driver_id": trip.driver_id, "driver_name": trip.driver_name,
-            "trips_count": 0, "hours_worked": 0.0, "distance_km": 0.0, "hours_by_day": {},
-        })
-        row["trips_count"] += counts_in(trip, period_start, period_end)
-        row["hours_worked"] += hours
-        if trip.finished_at and period_start <= trip.finished_at < period_end:
-            row["distance_km"] += trip.distance_km or 0
-        for day, day_hours in hours_by_day(trip.started_at, end, period_start, period_end, tz).items():
-            row["hours_by_day"][day] = row["hours_by_day"].get(day, 0.0) + day_hours
+        # второй водитель в рейсе тоже на работе: часы в рейсе считаются обоим
+        crew = [(trip.driver_id, trip.driver_name)]
+        if getattr(trip, "co_driver_id", None):
+            crew.append((trip.co_driver_id, trip.co_driver_name))
+        for driver_id, driver_name in crew:
+            row = rows.setdefault(driver_id, {
+                "driver_id": driver_id, "driver_name": driver_name,
+                "trips_count": 0, "hours_worked": 0.0, "distance_km": 0.0, "hours_by_day": {},
+            })
+            row["trips_count"] += counts_in(trip, period_start, period_end)
+            row["hours_worked"] += hours
+            if trip.finished_at and period_start <= trip.finished_at < period_end:
+                row["distance_km"] += trip.distance_km or 0
+            for day, day_hours in hours_by_day(trip.started_at, end, period_start, period_end, tz).items():
+                row["hours_by_day"][day] = row["hours_by_day"].get(day, 0.0) + day_hours
 
     for row in rows.values():
         row["hours_worked"] = round(row["hours_worked"], 2)

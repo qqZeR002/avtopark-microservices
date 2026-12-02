@@ -134,6 +134,12 @@ async def lifespan(app: FastAPI):
         "ALTER TABLE trips ADD COLUMN IF NOT EXISTS inspector VARCHAR(100)",
         "ALTER TABLE vehicle_state ADD COLUMN IF NOT EXISTS odometer DOUBLE PRECISION",
         "ALTER TABLE vehicle_state ADD COLUMN IF NOT EXISTS to_requested_at TIMESTAMPTZ",
+        "ALTER TABLE trips ADD COLUMN IF NOT EXISTS co_driver_id INTEGER",
+        "ALTER TABLE trips ADD COLUMN IF NOT EXISTS co_driver_name VARCHAR(150)",
+        "ALTER TABLE trips ADD COLUMN IF NOT EXISTS mode VARCHAR(10) NOT NULL DEFAULT 'single'",
+        "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS co_driver_id INTEGER",
+        "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS co_driver_name VARCHAR(150)",
+        "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS mode VARCHAR(10) NOT NULL DEFAULT 'single'",
     ))
     start_publisher(SessionLocal, OutboxEvent)
     start_consumer("trips.maintenance-completed", handle_event)
@@ -146,13 +152,20 @@ app = FastAPI(title="Автопарк: поездки и заявки клиен
 
 # ---------- Вспомогательное ----------
 
-def lock(db: Session, vehicle_id: int | None = None, driver_id: int | None = None):
-    """НФТ-4: пока одна транзакция проверяет и меняет занятость машины и водителя,
-    вторая с той же машиной или тем же водителем ждёт. Порядок всегда: машина, потом водитель."""
+def lock(db: Session, vehicle_id: int | None = None, driver_id: int | None = None,
+         co_driver_id: int | None = None):
+    """НФТ-4: пока одна транзакция проверяет и меняет занятость машины и водителей,
+    вторая с той же машиной или тем же водителем ждёт. Порядок всегда: машина, потом водители
+    по возрастанию номера, чтобы две транзакции не ждали друг друга."""
     if vehicle_id:
         db.execute(text("SELECT pg_advisory_xact_lock(1, :id)"), {"id": vehicle_id})
-    if driver_id:
-        db.execute(text("SELECT pg_advisory_xact_lock(2, :id)"), {"id": driver_id})
+    for item in sorted({d for d in (driver_id, co_driver_id) if d}):
+        db.execute(text("SELECT pg_advisory_xact_lock(2, :id)"), {"id": item})
+
+
+def as_driver(column_main, column_co, driver_id: int):
+    """Водитель занят и как основной, и как второй водитель."""
+    return or_(column_main == driver_id, column_co == driver_id)
 
 
 def vehicle_state(db: Session, vehicle_id: int) -> VehicleState:
@@ -174,6 +187,19 @@ def init_state(db: Session, vehicle: dict) -> VehicleState:
             baseline = odometer if baseline is None else baseline
             state.km_since_to = (state.km_since_to or 0.0) + max(0.0, odometer - baseline)
     return state
+
+
+def check_departure(db: Session, vehicle: dict, driver: dict, co_driver: dict | None, mode: str,
+                    moment: datetime, planned_end: datetime, checks,
+                    exclude_booking: int | None = None) -> str | None:
+    """Все проверки выпуска на линию для машины, водителя и второго водителя."""
+    now = now_utc()
+    situation = build_situation(db, vehicle, driver, now, exclude_booking=exclude_booking, around=moment)
+    problem = rules.check_trip_start(situation, moment, planned_end, mode, co_driver is not None)
+    if not problem and co_driver:
+        co = build_situation(db, vehicle, co_driver, now, exclude_booking=exclude_booking, around=moment)
+        problem = rules.check_co_driver(co, driver["id"], moment, planned_end, mode, trip_start=True)
+    return problem or rules.check_prechecks(checks.medic, checks.inspector) or maintenance_problem(vehicle)
 
 
 def maintenance_problem(vehicle: dict) -> str | None:
@@ -220,12 +246,13 @@ def build_situation(db: Session, vehicle: dict, driver: dict, now: datetime,
         driver = {**driver, "active": False}
     state = init_state(db, vehicle) if vid else None
     vehicle_trip = active_trip(db, Trip.vehicle_id, vid)
-    driver_trip = active_trip(db, Trip.driver_id, did)
+    on_trip = as_driver(Trip.driver_id, Trip.co_driver_id, did)
+    driver_trip = db.scalar(select(Trip).where(on_trip, Trip.status == "active"))
     last_vehicle_finish = db.scalar(select(func.max(Trip.finished_at)).where(Trip.vehicle_id == vid))
-    last_driver_finish = db.scalar(select(func.max(Trip.finished_at)).where(Trip.driver_id == did))
+    last_driver_finish = db.scalar(select(func.max(Trip.finished_at)).where(on_trip))
 
-    def bookings_of(column, value):
-        query = select(Booking).where(column == value, Booking.status == "assigned")
+    def bookings_of(condition):
+        query = select(Booking).where(condition, Booking.status == "assigned")
         if exclude_booking:
             query = query.where(Booking.id != exclude_booking)
         return db.scalars(query).all()
@@ -236,13 +263,15 @@ def build_situation(db: Session, vehicle: dict, driver: dict, now: datetime,
             result.append(Busy(trip.started_at, expected_end(trip, now), f"поездка №{trip.id}"))
         return result
 
-    driver_bookings = bookings_of(Booking.driver_id, did)
+    driver_bookings = bookings_of(as_driver(Booking.driver_id, Booking.co_driver_id, did))
     around = around or now
     recent_trips = db.scalars(select(Trip).where(
-        Trip.driver_id == did, Trip.started_at > around - timedelta(days=2),
+        on_trip, Trip.started_at > around - timedelta(days=rules.MAX_MULTIDAY_DAYS + 2),
         Trip.started_at < around + timedelta(days=3))).all()
-    driver_work = [(t.started_at, t.finished_at or expected_end(t, now)) for t in recent_trips]
-    driver_work += [(b.planned_start, b.planned_end) for b in driver_bookings]
+    driver_work = [rules.work_item(t.started_at, t.finished_at or expected_end(t, now), t.mode or "single",
+                                   t.co_driver_id is not None) for t in recent_trips]
+    driver_work += [rules.work_item(b.planned_start, b.planned_end, b.mode or "single", b.co_driver_id is not None)
+                    for b in driver_bookings]
 
     return Situation(
         vehicle=vehicle, driver=driver,
@@ -254,7 +283,7 @@ def build_situation(db: Session, vehicle: dict, driver: dict, now: datetime,
             Block.vehicle_id == vid, Block.cleared_at.is_(None))).all()],
         km_since_to=state.km_since_to if state else 0.0,
         last_to_at=state.last_to_at if state else None,
-        vehicle_busy=busy(bookings_of(Booking.vehicle_id, vid), vehicle_trip),
+        vehicle_busy=busy(bookings_of(Booking.vehicle_id == vid), vehicle_trip),
         driver_busy=busy(driver_bookings, driver_trip),
         driver_work=driver_work,
     )
@@ -268,6 +297,9 @@ def trip_event_data(trip: Trip, by: str, **extra) -> dict:
         "vehicle_plate": trip.vehicle_plate,
         "driver_id": trip.driver_id,
         "driver_name": trip.driver_name,
+        "co_driver_id": trip.co_driver_id,
+        "co_driver_name": trip.co_driver_name,
+        "mode": trip.mode,
         "purpose": trip.purpose,
         "started_at": trip.started_at.isoformat(),
         "planned_end": trip.planned_end.isoformat() if trip.planned_end else None,
@@ -296,6 +328,9 @@ def booking_event_data(booking: Booking, by: str | None, **extra) -> dict:
         "vehicle_plate": booking.vehicle_plate,
         "driver_id": booking.driver_id,
         "driver_name": booking.driver_name,
+        "co_driver_id": booking.co_driver_id,
+        "co_driver_name": booking.co_driver_name,
+        "mode": booking.mode,
         "status": booking.status,
         "cancel_reason": booking.cancel_reason,
         "by": by,
@@ -304,11 +339,14 @@ def booking_event_data(booking: Booking, by: str | None, **extra) -> dict:
 
 
 def create_trip(db: Session, vehicle: dict, driver: dict, purpose: str, moment: datetime,
-                planned_end: datetime, user: str, checks, booking: Booking | None = None) -> Trip:
+                planned_end: datetime, user: str, checks, booking: Booking | None = None,
+                co_driver: dict | None = None, mode: str = "single") -> Trip:
     state = init_state(db, vehicle)
     trip = Trip(
         vehicle_id=vehicle["id"], vehicle_plate=vehicle["plate"],
         driver_id=driver["id"], driver_name=driver["full_name"],
+        co_driver_id=co_driver["id"] if co_driver else None,
+        co_driver_name=co_driver["full_name"] if co_driver else None, mode=mode,
         booking_id=booking.id if booking else None,
         purpose=purpose, started_at=moment, planned_end=planned_end, created_by=user,
         odometer_start=state.odometer, medic=checks.medic.strip(), inspector=checks.inspector.strip(),
@@ -358,16 +396,15 @@ def start_trip(body: TripStart, x_user: str = Header(default="unknown"),
     planned_end = to_utc(body.planned_end)
     vehicle = fleet_client.get_vehicle(body.vehicle_id)
     driver = fleet_client.get_driver(body.driver_id)
+    co_driver = fleet_client.get_driver(body.co_driver_id) if body.co_driver_id else None
 
-    lock(db, vehicle["id"], driver["id"])
-    situation = build_situation(db, vehicle, driver, now_utc(), around=moment)
-    problem = (rules.check_trip_start(situation, moment, planned_end)
-               or rules.check_prechecks(body.medic, body.inspector)
-               or maintenance_problem(vehicle))
+    lock(db, vehicle["id"], driver["id"], body.co_driver_id)
+    problem = check_departure(db, vehicle, driver, co_driver, body.mode, moment, planned_end, body)
     if problem:
         raise HTTPException(409, problem)
 
-    trip = create_trip(db, vehicle, driver, body.purpose, moment, planned_end, x_user, body)
+    trip = create_trip(db, vehicle, driver, body.purpose, moment, planned_end, x_user, body,
+                       co_driver=co_driver, mode=body.mode)
     db.commit()
     return trip_out(trip)
 
@@ -465,11 +502,14 @@ def current_status(db: Session = Depends(get_db)):
 
 
 def in_use(db: Session, kind: str, item_id: int) -> tuple[Trip | None, list[Booking]]:
-    trip_column, booking_column = ((Trip.vehicle_id, Booking.vehicle_id) if kind == "vehicle"
-                                   else (Trip.driver_id, Booking.driver_id))
-    trip = active_trip(db, trip_column, item_id)
+    if kind == "vehicle":
+        trip_cond, booking_cond = Trip.vehicle_id == item_id, Booking.vehicle_id == item_id
+    else:
+        trip_cond = as_driver(Trip.driver_id, Trip.co_driver_id, item_id)
+        booking_cond = as_driver(Booking.driver_id, Booking.co_driver_id, item_id)
+    trip = db.scalar(select(Trip).where(trip_cond, Trip.status == "active"))
     bookings = db.scalars(select(Booking).where(
-        booking_column == item_id, Booking.status == "assigned", Booking.planned_end > now_utc())).all()
+        booking_cond, Booking.status == "assigned", Booking.planned_end > now_utc())).all()
     return trip, bookings
 
 
@@ -518,18 +558,26 @@ def find_booking(db: Session, booking_id: int) -> Booking:
     return booking
 
 
-def assign(db: Session, booking: Booking, vehicle_id: int, driver_id: int):
-    """Закрепляет за заявкой машину и водителя, проверив занятость (БП-12) и правила."""
+def assign(db: Session, booking: Booking, vehicle_id: int, driver_id: int, co_driver_id: int | None = None):
+    """Закрепляет за заявкой машину и водителей, проверив занятость (БП-12) и правила."""
     vehicle = fleet_client.get_vehicle(vehicle_id)
     driver = fleet_client.get_driver(driver_id)
-    lock(db, vehicle_id, driver_id)
-    situation = build_situation(db, vehicle, driver, now_utc(), exclude_booking=booking.id,
-                                trips_are_busy=True, around=booking.planned_start)
-    problem = rules.check_assignment(situation, booking.category, booking.planned_start, booking.planned_end)
+    co_driver = fleet_client.get_driver(co_driver_id) if co_driver_id else None
+    lock(db, vehicle_id, driver_id, co_driver_id)
+    now = now_utc()
+    start, end = booking.planned_start, booking.planned_end
+    situation = build_situation(db, vehicle, driver, now, exclude_booking=booking.id,
+                                trips_are_busy=True, around=start)
+    problem = rules.check_assignment(situation, booking.category, start, end, booking.mode, co_driver is not None)
+    if not problem and co_driver:
+        co = build_situation(db, vehicle, co_driver, now, exclude_booking=booking.id, trips_are_busy=True, around=start)
+        problem = rules.check_co_driver(co, driver["id"], start, end, booking.mode)
     if problem:
         raise HTTPException(409, problem)
     booking.vehicle_id, booking.vehicle_plate = vehicle["id"], vehicle["plate"]
     booking.driver_id, booking.driver_name = driver["id"], driver["full_name"]
+    booking.co_driver_id = co_driver["id"] if co_driver else None
+    booking.co_driver_name = co_driver["full_name"] if co_driver else None
     booking.status = "assigned"
 
 
@@ -565,7 +613,16 @@ def list_bookings(status: str | None = None, vehicle_id: int | None = None, driv
         if booking.status == "assigned" and booking.vehicle_id in vehicles and booking.driver_id in drivers:
             situation = build_situation(db, vehicles[booking.vehicle_id], drivers[booking.driver_id], now,
                                         exclude_booking=booking.id)
-        result.append(booking_out(booking, situation, now))
+        out = booking_out(booking, situation, now)
+        co = drivers.get(booking.co_driver_id) if booking.co_driver_id else None
+        if booking.status == "assigned" and co:
+            if not co["active"]:
+                out.warnings.append(f"Второй водитель {co['full_name']} уволен - назначьте другого")
+            elif booking.category not in co["categories"]:
+                out.warnings.append(f"У второго водителя больше нет категории {booking.category}")
+            elif rules.license_problem(co, booking.planned_end):
+                out.warnings.append("Второй водитель: " + rules.license_problem(co, booking.planned_end))
+        result.append(out)
     return result
 
 
@@ -574,17 +631,18 @@ def create_booking(body: BookingCreate, x_user: str = Header(default="unknown"),
                    db: Session = Depends(get_db)):
     """ФТ-14: клиент позвонил и записал перевозку на время."""
     start, end = to_utc(body.planned_start), to_utc(body.planned_end)
-    problem = rules.check_booking_time(start, end, now_utc())
+    problem = rules.check_booking_time(start, end, now_utc(), mode=body.mode)
     if problem:
         raise HTTPException(409, problem)
     if (body.vehicle_id is None) != (body.driver_id is None):
         raise HTTPException(409, "Назначьте сразу и машину, и водителя или пока никого")
 
     booking = Booking(client_name=body.client_name.strip(), client_phone=body.client_phone.strip(),
-                      purpose=body.purpose.strip(), category=body.category,
+                      purpose=body.purpose.strip(), category=body.category, mode=body.mode,
                       planned_start=start, planned_end=end, status="new", created_by=x_user)
     if body.vehicle_id is not None:
-        assign(db, booking, body.vehicle_id, body.driver_id)  # до записи: отказ не займёт номер
+        # до записи: отказ не займёт номер
+        assign(db, booking, body.vehicle_id, body.driver_id, body.co_driver_id)
     db.add(booking)
     db.flush()
     add_event(db, OutboxEvent, "booking.created", booking_event_data(booking, x_user))
@@ -608,11 +666,16 @@ def update_booking(booking_id: int, body: BookingUpdate, x_user: str = Header(de
             changes.append(field)
 
     time_changed = False
-    if body.planned_start is not None or body.planned_end is not None:
+    if body.mode is not None and body.mode != booking.mode:
+        booking.mode = body.mode
+        time_changed = True  # другой вид поездки - другие пределы
+        changes.append("mode")
+    if body.planned_start is not None or body.planned_end is not None or "mode" in changes:
         start = to_utc(body.planned_start) if body.planned_start else booking.planned_start
         end = to_utc(body.planned_end) if body.planned_end else booking.planned_end
-        if (start, end) != (booking.planned_start, booking.planned_end):
-            problem = rules.check_booking_time(start, end, now_utc(), start_changed=start != booking.planned_start)
+        if (start, end) != (booking.planned_start, booking.planned_end) or "mode" in changes:
+            problem = rules.check_booking_time(start, end, now_utc(), start_changed=start != booking.planned_start,
+                                               mode=booking.mode)
             if problem:
                 raise HTTPException(409, problem)
             booking.planned_start, booking.planned_end = start, end
@@ -623,20 +686,24 @@ def update_booking(booking_id: int, body: BookingUpdate, x_user: str = Header(de
         time_changed = True  # категорию тоже надо перепроверить
         changes.append("category")
 
+    co_driver_id = None if body.remove_co_driver or booking.mode == "single" else (
+        body.co_driver_id or booking.co_driver_id)
     if body.unassign:
         booking.vehicle_id = booking.vehicle_plate = booking.driver_id = booking.driver_name = None
+        booking.co_driver_id = booking.co_driver_name = None
         booking.status = "new"
         changes.append("unassigned")
-    elif body.vehicle_id is not None or body.driver_id is not None:
+    elif body.vehicle_id is not None or body.driver_id is not None or body.co_driver_id is not None \
+            or body.remove_co_driver:
         vehicle_id = body.vehicle_id or booking.vehicle_id
         driver_id = body.driver_id or booking.driver_id
         if not vehicle_id or not driver_id:
             raise HTTPException(409, "Назначьте и машину, и водителя")
-        assign(db, booking, vehicle_id, driver_id)
+        assign(db, booking, vehicle_id, driver_id, co_driver_id)
         changes.append("assigned")
     elif booking.status == "assigned" and time_changed:
-        # Перенесли время - проверяем, свободны ли те же машина и водитель
-        assign(db, booking, booking.vehicle_id, booking.driver_id)
+        # Перенесли время или сменили вид поездки - проверяем тех же машину и водителей
+        assign(db, booking, booking.vehicle_id, booking.driver_id, co_driver_id)
 
     if not changes:
         return booking_out(booking, None, now_utc())
@@ -672,17 +739,17 @@ def start_booking(booking_id: int, body: BookingStart, x_user: str = Header(defa
         raise HTTPException(409, problem)
     vehicle = fleet_client.get_vehicle(booking.vehicle_id)
     driver = fleet_client.get_driver(booking.driver_id)
+    co_driver = fleet_client.get_driver(booking.co_driver_id) if booking.co_driver_id else None
 
-    lock(db, vehicle["id"], driver["id"])
-    situation = build_situation(db, vehicle, driver, now_utc(), exclude_booking=booking.id, around=moment)
-    problem = (rules.check_trip_start(situation, moment, booking.planned_end)
-               or rules.check_prechecks(body.medic, body.inspector)
-               or maintenance_problem(vehicle))
+    lock(db, vehicle["id"], driver["id"], booking.co_driver_id)
+    problem = check_departure(db, vehicle, driver, co_driver, booking.mode, moment, booking.planned_end,
+                              body, exclude_booking=booking.id)
     if problem:
         raise HTTPException(409, problem)
 
     trip = create_trip(db, vehicle, driver, f"Заявка №{booking.id}: {booking.purpose}",
-                       moment, booking.planned_end, x_user, body, booking=booking)
+                       moment, booking.planned_end, x_user, body, booking=booking,
+                       co_driver=co_driver, mode=booking.mode)
     db.commit()
     return trip_out(trip)
 
@@ -705,50 +772,57 @@ def category_situations(db: Session, category: str, now: datetime, around: datet
 
 
 @app.get("/availability")
-def availability(start: datetime, end: datetime, category: str,
-                 exclude_booking: int | None = None, db: Session = Depends(get_db)):
+def availability(start: datetime, end: datetime, category: str, mode: str = "single",
+                 two_drivers: bool = False, exclude_booking: int | None = None, db: Session = Depends(get_db)):
     """Подбор: какие машины и водители свободны на [start, end) для категории."""
     start, end, now = to_utc(start), to_utc(end), now_utc()
-    problem = rules.check_interval(start, end, "заявки")
+    problem = rules.check_interval(start, end, "заявки", mode)
     if problem:
         raise HTTPException(400, problem)
+    two = two_drivers or mode == "team"
     vehicles, drivers = category_situations(db, category.upper(), now, start, exclude_booking)
     return {
         "vehicles": [{**v.vehicle, "warnings": rules.technical_problems(v, max(start, now))}
                      for v in vehicles if rules.vehicle_free(v, start, end)],
-        "drivers": [d.driver for d in drivers if rules.driver_free(d, start, end)],
+        "drivers": [d.driver for d in drivers if rules.driver_free(d, start, end, mode, two)],
     }
 
 
-def slot_out(start: datetime, end: datetime, vehicle: Situation, driver: Situation) -> dict:
+def slot_out(start: datetime, end: datetime, vehicle: Situation, driver: Situation,
+             co_driver: Situation | None = None) -> dict:
     return {
         "start": to_local(start).isoformat(timespec="minutes"),
         "end": to_local(end).isoformat(timespec="minutes"),
         "vehicle": {"id": vehicle.vehicle["id"], "plate": vehicle.vehicle["plate"], "model": vehicle.vehicle["model"]},
         "driver": {"id": driver.driver["id"], "full_name": driver.driver["full_name"]},
+        "co_driver": ({"id": co_driver.driver["id"], "full_name": co_driver.driver["full_name"]}
+                      if co_driver else None),
     }
 
 
 @app.get("/check-slot")
-def check_slot(start: datetime, end: datetime, category: str, vehicle_id: int | None = None,
-               driver_id: int | None = None, exclude_booking: int | None = None,
+def check_slot(start: datetime, end: datetime, category: str, mode: str = "single", two_drivers: bool = False,
+               vehicle_id: int | None = None, driver_id: int | None = None, exclude_booking: int | None = None,
                db: Session = Depends(get_db)):
     """ФТ-19: получится ли перевозка на это время. Если нет - почему и какое время
     или какой день подойдут (с той же длительностью)."""
     start, end, now = to_utc(start), to_utc(end), now_utc()
     category = category.upper()
-    problem = rules.check_interval(start, end, "заявки")
+    if mode not in rules.MODES:
+        raise HTTPException(400, "Неизвестный вид поездки")
+    problem = rules.check_interval(start, end, "заявки", mode)
     if problem:
         return {"fits": False, "reason": problem, "pair": None, "same_day": [], "other_days": []}
     vehicles, drivers = category_situations(db, category, now, start, exclude_booking, vehicle_id, driver_id)
     past = start < now - rules.BOOKING_PAST_TOLERANCE
-    pair = None if past else rules.find_pair(vehicles, drivers, start, end)
+    pair = None if past else rules.find_pair(vehicles, drivers, start, end, mode, two_drivers)
     reason = None
     if past:
         reason = f"Это время уже прошло ({format_local(start)})"
     elif not pair:
-        reason = rules.explain_busy(vehicles, drivers, category, start, end)
-    same_day, other_days = ([], []) if pair else rules.suggest_slots(vehicles, drivers, start, end, now)
+        reason = rules.explain_busy(vehicles, drivers, category, start, end, mode, two_drivers)
+    same_day, other_days = ([], []) if pair else rules.suggest_slots(
+        vehicles, drivers, start, end, now, mode=mode, two_drivers=two_drivers)
     return {
         "fits": bool(pair), "reason": reason,
         "pair": slot_out(start, end, *pair) if pair else None,

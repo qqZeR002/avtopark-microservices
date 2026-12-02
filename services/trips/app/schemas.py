@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from .timeutil import LocalDateTime
 
 Category = Literal["B", "C", "D"]
+Mode = Literal["single", "team", "multiday"]
 
 
 def _empty_to_none(value):
@@ -24,6 +25,8 @@ class TripStart(Prechecks):
     """Выпуск без заявки клиента (срочная поездка)."""
     vehicle_id: int
     driver_id: int
+    co_driver_id: int | None = None  # второй водитель
+    mode: Mode = "single"
     purpose: str = Field(min_length=1, max_length=300)
     at: datetime | None = None
     planned_end: datetime
@@ -47,6 +50,9 @@ class TripOut(BaseModel):
     vehicle_plate: str
     driver_id: int
     driver_name: str
+    co_driver_id: int | None
+    co_driver_name: str | None
+    mode: str
     booking_id: int | None
     purpose: str
     status: str
@@ -71,8 +77,10 @@ class BookingCreate(BaseModel):
     category: Category
     planned_start: datetime
     planned_end: datetime
+    mode: Mode = "single"
     vehicle_id: int | None = None  # можно назначить сразу или позже
     driver_id: int | None = None
+    co_driver_id: int | None = None
 
 
 class BookingUpdate(BaseModel):
@@ -86,8 +94,11 @@ class BookingUpdate(BaseModel):
     category: Category | None = None
     planned_start: datetime | None = None
     planned_end: datetime | None = None
+    mode: Mode | None = None
+    remove_co_driver: bool = False
     vehicle_id: int | None = None
     driver_id: int | None = None
+    co_driver_id: int | None = None
     unassign: bool = False
 
 
@@ -113,6 +124,9 @@ class BookingOut(BaseModel):
     vehicle_plate: str | None
     driver_id: int | None
     driver_name: str | None
+    mode: str
+    co_driver_id: int | None
+    co_driver_name: str | None
     status: str
     trip_id: int | None
     cancel_reason: str | None

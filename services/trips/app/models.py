@@ -28,6 +28,9 @@ class Booking(Base):
     vehicle_plate: Mapped[str | None] = mapped_column(String(20))
     driver_id: Mapped[int | None] = mapped_column(index=True)
     driver_name: Mapped[str | None] = mapped_column(String(150))
+    mode: Mapped[str] = mapped_column(String(10), default="single")  # вид поездки, см. rules.MODES
+    co_driver_id: Mapped[int | None] = mapped_column(index=True)
+    co_driver_name: Mapped[str | None] = mapped_column(String(150))
 
     status: Mapped[str] = mapped_column(String(15), default="new")
     trip_id: Mapped[int | None] = mapped_column()
@@ -50,6 +53,9 @@ class Trip(Base):
     vehicle_plate: Mapped[str] = mapped_column(String(20))
     driver_id: Mapped[int] = mapped_column(index=True)
     driver_name: Mapped[str] = mapped_column(String(150))
+    co_driver_id: Mapped[int | None] = mapped_column(index=True)  # второй водитель
+    co_driver_name: Mapped[str | None] = mapped_column(String(150))
+    mode: Mapped[str] = mapped_column(String(10), default="single")
     booking_id: Mapped[int | None] = mapped_column()  # по какой заявке клиента (если по заявке)
 
     purpose: Mapped[str] = mapped_column(String(300))

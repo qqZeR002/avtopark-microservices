@@ -19,10 +19,20 @@ def _time(value: str | None) -> str:
     return format_local(datetime.fromisoformat(value)) if value else "-"
 
 
+MODES = {"team": "без остановок, два водителя", "multiday": "многодневный рейс с ночным отдыхом"}
+
+
 def _crew(data: dict) -> str:
     if data.get("vehicle_plate") and data.get("driver_name"):
-        return f"{data['vehicle_plate']}, водитель {data['driver_name']}"
+        crew = f"{data['vehicle_plate']}, водитель {data['driver_name']}"
+        if data.get("co_driver_name"):
+            crew += f" и {data['co_driver_name']}"
+        return crew
     return "машина не назначена"
+
+
+def _mode(data: dict) -> str:
+    return f" ({MODES[data['mode']]})" if data.get("mode") in MODES else ""
 
 
 def describe(event_type: str, data: dict) -> str:
@@ -31,7 +41,7 @@ def describe(event_type: str, data: dict) -> str:
         head = (f"Заявка №{data['booking_id']} ({data['client_name']}, {data['client_phone']}) "
                 f"на {_time(data['planned_start'])} - {_time(data['planned_end'])}")
         if event_type == "booking.created":
-            return f"{head} записана: {data['purpose']}; {_crew(data)}"
+            return f"{head}{_mode(data)} записана: {data['purpose']}; {_crew(data)}"
         if event_type == "booking.updated":
             changed = ", ".join(FIELD_NAMES.get(c, c) for c in data.get("changes", []))
             return f"{head} изменена ({changed}); {_crew(data)}"
@@ -47,9 +57,8 @@ def describe(event_type: str, data: dict) -> str:
 
     if event_type == "trip.started":
         source = f" по заявке №{data['booking_id']}" if data.get("booking_id") else " без заявки"
-        text = (f"Поездка №{data['trip_id']}{source}: выезд {_time(data['started_at'])}, "
-                f"{data['vehicle_plate']}, водитель {data['driver_name']}, "
-                f"вернуться до {_time(data.get('planned_end'))}")
+        text = (f"Поездка №{data['trip_id']}{source}{_mode(data)}: выезд {_time(data['started_at'])}, "
+                f"{_crew(data)}, вернуться до {_time(data.get('planned_end'))}")
         if data.get("medic"):
             text += f". Медосмотр: {data['medic']}, техосмотр: {data.get('inspector')}"
         return text
